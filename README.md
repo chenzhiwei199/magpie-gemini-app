@@ -72,14 +72,14 @@ magpie plugin update
 ### 方式二 下载 GitHub Release 离线包安装
 
 1. 在本仓库 [Releases](https://github.com/chenzhiwei199/magpie-gemini-app/releases) 页面下载 `magpie-gemini-app-0.1.7-magpie.4.tgz` 与对应的 `.sha256` 文件并核对校验和。
-2. 将压缩包解压到一个**固定目录**（例如 `~/.local/share/magpie-plugins/magpie-gemini-app`）。
-3. 将解压出的 `package/` 目录作为本地插件添加到 Magpie（界面「插件 → 添加」或命令行）。
+2. 将压缩包去掉顶层 `package/` 目录后解压到一个**固定目录**（例如 `~/.local/share/magpie-plugins/magpie-gemini-app`），确保目录名保持为 `magpie-gemini-app`。
+3. 将该固定目录作为本地插件添加到 Magpie（界面「插件 → 添加」或命令行）。
 
 ```sh
 shasum -a 256 -c magpie-gemini-app-0.1.7-magpie.4.tgz.sha256
 mkdir -p "$HOME/.local/share/magpie-plugins/magpie-gemini-app"
-tar -xzf magpie-gemini-app-0.1.7-magpie.4.tgz -C "$HOME/.local/share/magpie-plugins/magpie-gemini-app"
-magpie plugin add "$HOME/.local/share/magpie-plugins/magpie-gemini-app/package"
+tar -xzf magpie-gemini-app-0.1.7-magpie.4.tgz --strip-components=1 -C "$HOME/.local/share/magpie-plugins/magpie-gemini-app"
+magpie plugin add "$HOME/.local/share/magpie-plugins/magpie-gemini-app"
 ```
 
 ### 方式三 克隆源码目录安装

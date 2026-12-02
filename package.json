@@ -1,0 +1,94 @@
+{
+  "name": "magpie-gemini-app",
+  "version": "0.1.7-magpie.4",
+  "description": "Community fork of opencode-gemini-app (0.1.7) enhanced for Magpie and OpenCode: zero-dependency native Google Gemini HTTP/2 provider plugin with OAuth login, quota windows, 8x default concurrency, local Codex continuation, and long-output timeout protection.",
+  "type": "module",
+  "main": "./extensions/opencode/index.js",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "magpie": {
+    "maxConcurrency": 8,
+    "panels": [{"slot":"usage","title":"Gemini App · 本地上下文复用","file":".usage-panel/index.html"}]
+  },
+  "exports": {
+    ".": "./extensions/opencode/index.js",
+    "./server": "./extensions/opencode/v2.js"
+  },
+  "license": "MIT",
+  "author": "chenzhiwei199 (community fork of opencode-gemini-app by shawtim)",
+  "homepage": "https://github.com/chenzhiwei199/magpie-gemini-app#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chenzhiwei199/magpie-gemini-app.git"
+  },
+  "bugs": {
+    "url": "https://github.com/chenzhiwei199/magpie-gemini-app/issues"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "gemini",
+    "gemini-neon",
+    "gemini-hydrogen",
+    "oauth",
+    "http2"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "files": [
+    "CHANGELOG.md",
+    "DISCLAIMER.md",
+    "LICENSE",
+    "README.md",
+    "extensions/opencode/auth.js",
+    "extensions/opencode/fetch.js",
+    "extensions/opencode/reuse-panel.mjs",
+    ".usage-panel/index.html",
+    ".usage-panel/refresh.js",
+    "extensions/opencode/temporary-turns.mjs",
+    "extensions/opencode/index.js",
+    "extensions/opencode/models.js",
+    "extensions/opencode/v2.js",
+    "extensions/pi/auth.js",
+    "native-wire/consumer-tool-codec.mjs",
+    "native-wire/oauth-loopback.mjs",
+    "native-wire/protobuf.mjs",
+    "native-wire/robin-current.mjs",
+    "src/gateway/automatic-recovery.mjs",
+    "src/gateway/context-references.mjs",
+    "src/gateway/image-download.mjs",
+    "src/gateway/image-upload.mjs",
+    "src/gateway/native-diagnostic.mjs",
+    "src/gateway/native-evidence.mjs",
+    "src/gateway/native-response-limits.mjs",
+    "src/gateway/native-search-citations.mjs",
+    "src/gateway/native-search-diagnostic.mjs",
+    "src/gateway/native-search-metadata.mjs",
+    "src/gateway/native-transport.mjs",
+    "src/gateway/oauth-client-defaults.mjs",
+    "src/gateway/oauth-identity.mjs",
+    "src/gateway/outbound-proxy.mjs",
+    "src/gateway/output-recovery.mjs",
+    "src/gateway/quota-failover.mjs",
+    "src/gateway/quota.mjs",
+    "src/gateway/quota-transport.mjs",
+    "src/gateway/soft-error.mjs",
+    "src/gateway/structured-output.mjs",
+    "src/gateway/subscription-transport.mjs",
+    "src/gateway/subscription.mjs",
+    "src/gateway/terms.mjs",
+    "src/image-input.mjs",
+    "src/image-url.mjs",
+    "src/native-provider.mjs",
+    "src/openai-contract.mjs",
+    "src/openai-usage.mjs",
+    "src/prompt-tool-schema.mjs",
+    "src/responses-tool-namespaces.mjs",
+    "src/tool-protocol.mjs"
+  ],
+  "dependencies": {}
+}

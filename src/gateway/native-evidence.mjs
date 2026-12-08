@@ -81,6 +81,10 @@ export function safeNativeEvidence(value) {
   if (!value || typeof value !== "object") return null;
   const upstreamMessage = sanitizeUpstreamMessage(value.upstreamMessage);
   const http2ResetCode = bounded(value.http2ResetCode, 1, 0xffffffff);
+  const http2GoawayCode = bounded(value.http2GoawayCode, 0, 0xffffffff);
+  const http2GoawayDebugData = typeof value.http2GoawayDebugData === 'string' && /^[A-Za-z0-9_.: -]{1,64}$/.test(value.http2GoawayDebugData)
+    ? value.http2GoawayDebugData
+    : null;
   const streamCloseCode = bounded(value.streamCloseCode, 1, 0xffffffff);
   const fallback = bounded(value.fallback, 0, 1);
   const downgradeReason = bounded(value.downgradeReason, 0, 0x7fffffff);
@@ -127,6 +131,8 @@ export function safeNativeEvidence(value) {
       .filter(key => typeof value[key] === 'boolean').map(key => [key, value[key]])),
     ...(upstreamMessage ? { upstreamMessage } : {}),
     ...(http2ResetCode !== null ? { http2ResetCode } : {}),
+    ...(http2GoawayCode !== null ? { http2GoawayCode } : {}),
+    ...(http2GoawayDebugData ? { http2GoawayDebugData } : {}),
     ...(typeof value.connectionEndObserved === 'boolean' ? { connectionEndObserved: value.connectionEndObserved } : {}),
     ...(streamCloseCode !== null ? { streamCloseCode } : {}),
   };

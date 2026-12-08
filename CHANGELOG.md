@@ -2,6 +2,30 @@
 
 All notable changes in this Magpie-focused community fork of `opencode-gemini-app` (`0.1.7`, upstream [`ShawTim/gemini-app2api`](https://github.com/ShawTim/gemini-app2api)) are documented below.
 
+## 0.1.7-magpie.8
+
+- Switched HTTP/2 keepalive PINGs in `src/gateway/native-transport.mjs` to idle-only scheduling (`schedulePing` based on `lastInboundAt`), raised the default idle interval from `15,000 ms` to `45,000 ms`, and added a `maxPingsWithoutData` safety cap (`16`, well below Google GFE's 22-ping `GOAWAY(11, too_many_pings)` cutoff on half-closed gRPC streams). Actively streaming long thinking turns now send zero HTTP/2 PINGs and run past 345 seconds uninterrupted, while dead silent sockets still fail promptly on ping timeout.
+- Unconditionally captured HTTP/2 `GOAWAY` error codes and sanitized debug tokens (`goawayCode` / `goawayDebugData`) through `getSafeStatus()`, `nativeEvidence`, `wireNote` (`:goaway<code>`), and `failureMessage()`.
+
+## 0.1.7-magpie.7
+
+- Added a shared request-level deadline (`requestDeadline`) in `extensions/opencode/fetch.js` so retries shrink `timeoutMs` and `progressTimeoutMs` to the remaining budget, stop when remaining time drops below `minRetryRemainingMs` (default 30s), and fail fast on long-attempt transport disconnects (`maxTransportRetryElapsedMs`, default 180s) instead of stacking multi-minute hangs.
+- Expanded `failureMessage()` with specific diagnostic codes and upstream context (`frameCount`, `http2ResetCode`, `upstreamHttpStatus`, `grpcStatus`, `upstreamMessage`) for transport, stream-reset, gRPC, and size-limit errors.
+- Enabled stateless `response_format` handling in `extensions/opencode/temporary-turns.mjs` (`{ scope, end() {} }`) so structured-output calls keep single-text framing, gzip compression, immutable `context-references` reuse, and thinking-phase keepalive without touching the mutable parent lease, omit `tool_call` instructions when no tools are offered, and default `thinking_level = 1` when tools are absent and reasoning effort is omitted.
+- Added `stripLeakedGroundingPrompt` in `src/gateway/output-recovery.mjs` and wired it into `src/native-provider.mjs` to strip verbatim leaked upstream grounding boilerplate while keeping `result.content` aligned with streamed output for subsequent `delta:matched` continuation.
+
+## 0.1.7-magpie.6
+
+- Recognized Gemini 4 Neon live thinking summary frames (`ClientGenerateResponse.field 6` and repeated `field 8`) in `src/gateway/output-recovery.mjs` and `src/native-provider.mjs` with bounded SHA-256 step deduplication (`seenThoughtSteps`), refreshing the progress idle timer and opening SSE keepalive early once model mode and attribution are verified.
+- Prevented premature `pre_tool_output_idle` timeouts when post-commentary thinking continues via `field 6` frames.
+- Scoped automatic recovery retry budgets per recovery kind (`tool_protocol` / `structured_output` up to 2, other transient kinds up to 1, total cap 2) and added clearer error messages for `EMPTY_NATIVE_RESPONSE` and `NATIVE_SOFT_ERROR_RESPONSE`.
+
+## 0.1.7-magpie.5
+
+- Tolerated non-JSON single-backslash literal escapes (such as `\|`, `\d`, `\s`, `\.`, `\$`) inside model-emitted `tool_call` JSON strings (`tolerateLiteralBackslash: true`) while preserving strict RFC 8259 validation for caller inputs, broken `\u` escapes, and raw control characters.
+- Held short pre-tool commentary (up to `8,192 B` by default) until tool validation succeeds so `INVALID_TOOL_JSON` and `TRUNCATED_TOOL_CALL` errors keep `publishedBytes === 0` and trigger in-stream automatic recovery with tailored recovery hints instead of leaking orphaned prose.
+- Treated visibly truncated short preambles stalling on `post_output_idle` as recoverable incomplete responses instead of terminating with zero tool calls, and logged `toolProtocolReason` in `wireNote` and `failureMessage()`.
+
 ## 0.1.7-magpie.4
 
 - Extended long-output streaming survival for large reports and long tool-call arguments. Verified output growth refreshes the 5-minute progress idle deadline up to a 10-minute total turn ceiling, while identical repeated snapshots do not extend the deadline.

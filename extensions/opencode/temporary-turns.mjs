@@ -19,12 +19,15 @@ export function temporaryTurns() {
       if (headers.has('x-magpie-caller-via')) { note('remote'); return; }
       if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id ?? '')) { note('session_id'); return; }
       const key = JSON.stringify([id, headers.get('x-magpie-subagent')]);
-      const skip = epoch === undefined ? 'account' : body.native_search ? 'native_search' :
-        body.response_format ? 'response_format' : null;
+      const skip = epoch === undefined ? 'account' : body.native_search ? 'native_search' : null;
       if (skip) { note(skip); return; }
       // Remote image URLs can change even when their spelling does not.
       if (body[CANONICAL_BUILT].images.some(i => i.url)) { note('remote_image'); return; }
       const scope=JSON.stringify([key,epoch]);
+      // Structured-output turns skip mutable parent continuation so they never disturb
+      // the active conversation lease, while still keeping single-text, compression, and
+      // immutable context-reference reuse within the same account/session scope.
+      if (body.response_format) { note('response_format'); return { scope, end() {} }; }
       // Overlap loses only the mutable parent lease. A full independent turn
       // may still reuse immutable references, and must not release the owner.
       if(busy.has(key)){note('overlap');return {scope};}

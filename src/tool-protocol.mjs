@@ -36,7 +36,7 @@ export const TOOL_JSON_REASONS = Object.freeze([
 
 /** Bounded JSON parser: rejects duplicate keys, non-finite numbers and deep or
  * oversized trees, rather than silently overwriting ambiguous arguments. */
-export function parseBoundedJson(text, { status = 400 } = {}) {
+export function parseBoundedJson(text, { status = 400, tolerateLiteralBackslash = false } = {}) {
   const bad = (reason = 'invalid_syntax') => {
     const error = protocolError('INVALID_TOOL_JSON', status);
     error.toolProtocolReason = reason;
@@ -48,11 +48,14 @@ export function parseBoundedJson(text, { status = 400 } = {}) {
   const ws = () => { while (/[\t\n\r ]/.test(text[pos] ?? '\0')) pos++; };
   const string = () => {
     const start = pos++;
+    let normalized = null;
+    let sliceStart = start;
     while (pos < text.length) {
       const ch = text[pos++];
       if (ch === '"') {
+        const raw = normalized === null ? text.slice(start, pos) : normalized + text.slice(sliceStart, pos);
         let result;
-        try { result = JSON.parse(text.slice(start, pos)); } catch { bad('invalid_syntax'); }
+        try { result = JSON.parse(raw); } catch { bad('invalid_syntax'); }
         if (Buffer.from(result).toString('utf8') !== result) bad('invalid_surrogate');
         return result;
       }
@@ -65,7 +68,12 @@ export function parseBoundedJson(text, { status = 400 } = {}) {
           if (!/^[0-9a-fA-F]{4}/.test(text.slice(pos, pos + 4))) bad('invalid_escape');
           pos += 4;
         } else if (!'"\\/bfnrt'.includes(esc)) {
-          bad('invalid_escape');
+          if (tolerateLiteralBackslash && esc !== '\n' && esc !== '\r' && esc.charCodeAt(0) >= 0x20) {
+            normalized = (normalized ?? '') + text.slice(sliceStart, pos - 2) + '\\\\' + esc;
+            sliceStart = pos;
+          } else {
+            bad('invalid_escape');
+          }
         }
       }
     }
@@ -171,9 +179,9 @@ export function buildToolInstruction(tools = [], choice = 'auto') {
     '```tool_call',
     '{"name":"declared_name","arguments":{}}',
     '```',
-    'Arguments must be a JSON object matching the declared schema. Emit one strict UTF-8 JSON object per tool_call block with properly escaped strings (for multiple calls, use separate tool_call blocks; no trailing commas or raw newlines in strings). Never invent tools or results.',
+    'Arguments must be a JSON object matching the declared schema. Emit one strict UTF-8 JSON object per tool_call block with properly escaped strings (double-escape backslashes such as \\\\|, \\\\d, \\\\s, \\\\., and \\\\" in Markdown/regex/shell strings; for multiple calls, use separate tool_call blocks; no trailing commas or raw newlines in strings). Never invent tools or results.',
     'Only the caller executes tools. Wait for linked caller tool results before using results.',
-    'For a long file or report, when commentary is allowed, briefly identify the section you are about to write in visible text before the tool fence. When incremental writes are allowed, send one self-contained section per tool turn. Wait for its result before adding the next section; on resumption check what is already present. Never claim a write succeeded without its tool result.',
+    'For a long file or report, when commentary is allowed, briefly identify the section you are about to write in visible text before the tool fence. When incremental writes are allowed, keep each tool call bounded (around 12 KB or one self-contained section per tool turn) to avoid truncation. Wait for its result before adding the next section; on resumption check what is already present. Never claim a write succeeded without its tool result.',
     'After emitting your tool_call block(s), STOP your response immediately. Never emit, simulate, or echo [Caller tool result], [User], [Assistant], or any transcript role markers.',
     'A standalone top-level tool_call fence is reserved for actual requests; use json fences for literal examples. Inline references are text.',
     policy.forced ? `You MUST request only ${policy.forced}.` : choice === 'required' ? 'You MUST request at least one declared tool.' : 'Request tools only when needed.',
@@ -315,7 +323,7 @@ export function createToolCallSplitter({ newId = () => 'call_' + crypto.randomBy
     suppressed = true;
   };
   const emitCall = events => {
-    const parsed = parseBoundedJson(toolBody.trim(), { status: 502 });
+    const parsed = parseBoundedJson(toolBody.trim(), { status: 502, tolerateLiteralBackslash: true });
     if (!plainObject(parsed) || Object.keys(parsed).some(k => !['name', 'arguments'].includes(k)) || typeof parsed.name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(parsed.name) || !plainObject(parsed.arguments)) fail('INVALID_TOOL_CALL', 502);
     validateToolCall(parsed.name, parsed.arguments, policy);
     if (++seen > TOOL_LIMITS.calls) fail('TOOL_SIZE_LIMIT', 502);

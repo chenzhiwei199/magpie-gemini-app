@@ -1,5 +1,6 @@
 // Only a fully completed, verified empty ordinary turn is recoverable automatically.
 // Never promote thoughts/shareable/structured output to an assistant answer.
+import crypto from 'node:crypto';
 import { MODEL_MODES, canonicalModel } from '../openai-contract.mjs';
 import { parse } from '../../native-wire/protobuf.mjs';
 import { protocolError } from '../tool-protocol.mjs';
@@ -24,8 +25,26 @@ export function inspectNativeOutput(fields) {
   for (const field of mf) {
     if (field.number === 16 && field.wire === 2 && field.payload.length > 0) structuredThoughtHeaderBytes += field.payload.length;
   }
-  const nativeThoughtBytes = thoughtBytes + structuredThoughtHeaderBytes;
-  const thoughtsPresent = thoughtBytes > 0;
+  // ClientGenerateResponse field 6 (live thinking step summary) and repeated field 8
+  // (accumulated summaries) carry Gemini 4 Neon thoughts outside ModelResponse.field 12/16.
+  // Never use singular() because field 8 repeats and field 6 replaces step-by-step.
+  let clientThoughtBytes = 0;
+  let clientThoughtHasher = null;
+  for (const field of fields) {
+    if ((field.number === 6 || field.number === 8) && field.wire === 2 && field.payload.length > 0) {
+      clientThoughtBytes += field.payload.length;
+      if (!clientThoughtHasher) clientThoughtHasher = crypto.createHash('sha256');
+      clientThoughtHasher.update(Buffer.from([field.number]));
+      clientThoughtHasher.update(String(field.payload.length));
+      clientThoughtHasher.update(':');
+      clientThoughtHasher.update(field.payload);
+      clientThoughtHasher.update('\0');
+    }
+  }
+  const modelThoughtBytes = thoughtBytes + structuredThoughtHeaderBytes;
+  const nativeThoughtBytes = modelThoughtBytes + clientThoughtBytes;
+  const thoughtsPresent = thoughtBytes > 0 || clientThoughtBytes > 0;
+  const thoughtStepKey = clientThoughtHasher ? clientThoughtHasher.digest('hex') : null;
   // Descriptor model field19 is completenessState. Retain only the bounded raw
   // enum for diagnostics; its values are not established as acceptance rules.
   const completeness = mf.filter(field => field.number === 19);
@@ -35,7 +54,7 @@ export function inspectNativeOutput(fields) {
   // Native media/tree/artifact/goal channels are not caller-owned prompt tools.
   const structured = [4, 5, 13, 21, 23, 24, 25].some(number => mf.some(field => field.number === number && field.payload.length > 0));
   return { nativeShareableTextBytes: shareable?.payload.length ?? 0, nativeThoughtsPresent: thoughtsPresent,
-    nativeThoughtBytes,
+    nativeThoughtBytes, modelThoughtBytes, thoughtStepKey,
     nativeStructuredOutputPresent: structured, nativeRefusalPresent: refusal,
     ...(Number.isSafeInteger(completenessState) && completenessState >= 0 && completenessState <= 0x7fffffff ? { nativeCompletenessState: completenessState } : {}) };
 }
@@ -89,4 +108,20 @@ export function canCompleteInterruptedOutput({
     salvageToolErrors && callCount > 0 && toolErrors?.has?.(error?.code),
   );
   return usableTimeout || salvageValidatedCalls;
+}
+
+// Strip verbatim upstream Gemini grounding/citation boilerplate if the model
+// accidentally echoes its internal system instructions into visible display text.
+const LEAKED_GROUNDING_PROMPT_RE = /((?:\r?\n)*)[ \t]*(?:방금[ \t]*\r?\n)?system\r?\nDo NOT issue search queries to the google search tool for this prompt unless the user explicitly asks for it\.\r?\n\*\*Citation guidelines\*\*[\s\S]{100,2500}?\*\*Source Requirement:\*\*[\s\S]{100,2500}?\*\*A Citation Example:\*\*[\s\S]{20,600}?Justin Mason[\s\S]{20,400}?tax return filing\."[ \t]*((?:\r?\n)*)/g;
+
+export function stripLeakedGroundingPrompt(text) {
+  if (typeof text !== 'string' || !text.includes('Do NOT issue search queries to the google search tool')) {
+    return text;
+  }
+  return text.replace(LEAKED_GROUNDING_PROMPT_RE, (match, lead, trail, offset, source) => {
+    if (offset > 0 && !lead.length) return match;
+    const hasBefore = offset > 0;
+    const hasAfter = offset + match.length < source.length;
+    return hasBefore && hasAfter ? '\n\n' : '';
+  });
 }

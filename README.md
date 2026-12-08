@@ -4,7 +4,7 @@
 
 > **来源与独立声明**
 >
-> 本仓库是基于 [`ShawTim/gemini-app2api`](https://github.com/ShawTim/gemini-app2api)（`opencode-gemini-app 0.1.7`，MIT 协议）的个人开源社区定制版，当前版本为 `0.1.7-magpie.4`。本项目独立维护，与 Google LLC 及上游作者均无隶属、合作或背书关系。使用前请先阅读 [DISCLAIMER.md](DISCLAIMER.md) 与 [LICENSE](LICENSE)。
+> 本仓库是基于 [`ShawTim/gemini-app2api`](https://github.com/ShawTim/gemini-app2api)（`opencode-gemini-app 0.1.7`，MIT 协议）的个人开源社区定制版，当前版本为 `0.1.7-magpie.8`。本项目独立维护，与 Google LLC 及上游作者均无隶属、合作或背书关系。使用前请先阅读 [DISCLAIMER.md](DISCLAIMER.md) 与 [LICENSE](LICENSE)。
 
 ## 目录
 
@@ -60,7 +60,7 @@ magpie plugin rm opencode-gemini-app
 magpie plugin add github:chenzhiwei199/magpie-gemini-app
 
 # 如需锁定到指定发布标签
-magpie plugin add github:chenzhiwei199/magpie-gemini-app#v0.1.7-magpie.4
+magpie plugin add github:chenzhiwei199/magpie-gemini-app#v0.1.7-magpie.8
 ```
 
 后续升级直接执行以下命令。
@@ -71,14 +71,14 @@ magpie plugin update
 
 ### 方式二 下载 GitHub Release 离线包安装
 
-1. 在本仓库 [Releases](https://github.com/chenzhiwei199/magpie-gemini-app/releases) 页面下载 `magpie-gemini-app-0.1.7-magpie.4.tgz` 与对应的 `.sha256` 文件并核对校验和。
+1. 在本仓库 [Releases](https://github.com/chenzhiwei199/magpie-gemini-app/releases) 页面下载 `magpie-gemini-app-0.1.7-magpie.8.tgz` 与对应的 `.sha256` 文件并核对校验和。
 2. 将压缩包去掉顶层 `package/` 目录后解压到一个**固定目录**（例如 `~/.local/share/magpie-plugins/magpie-gemini-app`），确保目录名保持为 `magpie-gemini-app`。
 3. 将该固定目录作为本地插件添加到 Magpie（界面「插件 → 添加」或命令行）。
 
 ```sh
-shasum -a 256 -c magpie-gemini-app-0.1.7-magpie.4.tgz.sha256
+shasum -a 256 -c magpie-gemini-app-0.1.7-magpie.8.tgz.sha256
 mkdir -p "$HOME/.local/share/magpie-plugins/magpie-gemini-app"
-tar -xzf magpie-gemini-app-0.1.7-magpie.4.tgz --strip-components=1 -C "$HOME/.local/share/magpie-plugins/magpie-gemini-app"
+tar -xzf magpie-gemini-app-0.1.7-magpie.8.tgz --strip-components=1 -C "$HOME/.local/share/magpie-plugins/magpie-gemini-app"
 magpie plugin add "$HOME/.local/share/magpie-plugins/magpie-gemini-app"
 ```
 
@@ -163,7 +163,12 @@ magpie plugin login gemini-app
 - 上游连续返回内容完全相同的快照不会刷新进度计时器，防止死等卡死。
 - 在收到首个已验证的模型输出之前，流式响应不会提前返回 HTTP 200，从而保证鉴权失败、429 额度不足等前置错误能原样返回真实 HTTP 状态码。
 - 工具调用参数在完整闭合并通过校验前绝不会提前下发给客户端，避免半截参数误触发执行。如果模型整轮只生成超长工具参数而未输出普通解释文字，Codex 界面在工具参数闭合前可能暂时没有可见文字，此时后端正在通过 SSE keepalive 保持连接等待闭合。
-- 遇到 429 额度/限流错误或上游断连仍会正常报错，超长输出保护仅解决持续有效生成被固定 5 分钟误杀的问题。
+- 已识别 Gemini 4 Neon 的实时思考步骤帧并去重跟踪进展，验证模型与归因后即提前开启 SSE keepalive 并刷新进度超时，避免长达数分钟的深度思考在首字前被 5 分钟超时掐断。
+- HTTP/2 keepalive PING 采用入站静默触发机制（默认静默满 45 秒探测一次，单连接无出站数据 PING 上限 16 次），流式思考期间发出 0 次 PING，规避 Google 上游在半关闭 gRPC 连接发送第 23 次 PING 后下发 `GOAWAY(11, too_many_pings)` 强制断连，同时保留静默死连接探测与 `GOAWAY` 状态码诊断透传。
+- 全请求共享总截止时间预算，长耗时尝试（默认达到 180 秒）遇传输断连直接快速失败并输出具体错误码与上游帧数，避免多轮长超时叠加。
+- 模型输出大型 Markdown 或脚本工具调用时，自动兼容工具 JSON 内的非标准单反斜杠字面转义，并暂存短前置说明（默认 8 KB 内）以便在 `INVALID_TOOL_JSON`、`TRUNCATED_TOOL_CALL` 或截断前置语空闲停滞时同流自动恢复。
+- `response_format` 结构化输出请求（如会话标题摘要）支持无状态复用单文本压缩与只读原文附件，在无工具且未显式指定推理强度时默认使用轻量思考等级，并自动剥离上游偶发回显的内部检索引用说明模板。
+- 遇到 429 额度/限流错误或上游断连仍会正常报错，并返回可读的传输、gRPC 或工具协议诊断信息。
 
 ### 3. Token 估算、缓存命中率与额度消耗
 
@@ -190,7 +195,7 @@ export GEMINI_OAUTH_CLIENT_SECRET="your-client-secret"
 
 ## 本地测试与打包
 
-仓库自带 10 组回归测试（39 项用例），覆盖本地续接、重叠并发隔离、原文附件复用、单线程授权作用域、gRPC 压缩、额度并发刷新、工具拒调重放、登录条款开关、复用面板解析以及长输出进度超时保护。所有测试均为离线合成用例，不消耗真实 Google 额度。
+仓库自带 14 组回归测试（65 项用例），覆盖本地续接、重叠并发隔离、原文附件复用、单线程授权作用域、gRPC 压缩、额度并发刷新、工具拒调重放、登录条款开关、复用面板解析、长输出进度超时保护、工具 JSON 恢复、Neon 思考帧保活、请求截止时间与结构化输出加速，以及 HTTP/2 静默 PING 与 `GOAWAY` 诊断。所有测试均为离线合成用例，不消耗真实 Google 额度。
 
 ```sh
 # Node.js >= 22 运行全部单元测试
@@ -210,7 +215,7 @@ npm pack --ignore-scripts
 - **Install in Magpie** by running `magpie plugin add github:chenzhiwei199/magpie-gemini-app` (remove any existing `opencode-gemini-app` plugin first so only one `gemini-app` provider is active).
 - **Upgrade** with `magpie plugin update`.
 - **Defaults** set `magpie.maxConcurrency` to `8` (single-account Neon short-request waves passed 3, 4, 6, and 8 concurrent calls, and existing user caps stay preserved on upgrade) while both privacy options (`context-references` and `terms-on-login`) default to `false`.
-- **Long-output timeout** keeps a 5-minute progress idle deadline refreshed by verified output growth up to a 10-minute total ceiling. Duplicate snapshots never extend the timer, and incomplete tool arguments remain withheld.
+- **Long-output, thinking keepalive, and HTTP/2 resilience** keep a 5-minute progress idle deadline refreshed by verified text or deduplicated Gemini 4 Neon thinking progress up to a 10-minute shared request ceiling. HTTP/2 keepalive PINGs run only after 45s of inbound silence (capped at 16 per connection) to prevent Google GFE `GOAWAY(11, too_many_pings)` disconnects at 345s. Tool-call JSON parsing tolerates non-JSON literal backslash escapes and holds short pre-tool commentary so invalid or truncated tool calls auto-recover cleanly in-stream, while stateless `response_format` turns reuse compression and immutable context references.
 - **Usage and cache reporting** return logical context estimates (`estimated: true`) with `magpie_cache_unknown: true` because Google omits KV cache hit rates and per-request quota deltas. Optional `magpie_wire_input` telemetry records measured request and newly uploaded text attachment bytes.
 - **Change history** lives in [CHANGELOG.md](CHANGELOG.md).
 - **Disclaimer and license** affirm that this project is unaffiliated with Google LLC or the upstream author. See [DISCLAIMER.md](DISCLAIMER.md) and [LICENSE](LICENSE).

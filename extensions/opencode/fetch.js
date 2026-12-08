@@ -17,6 +17,55 @@ function failureMessage(error) {
   if (error?.code === 'NATIVE_QUOTA_INSUFFICIENT') return 'Gemini reports insufficient quota for the requested model.';
   if (error?.code === 'NATIVE_QUOTA_EXHAUSTED' || error?.code === 'NATIVE_RATE_LIMITED') return 'Gemini reported a quota or rate limit for the requested model.';
   if (error?.code === 'NATIVE_TURN_TIMEOUT') return 'Gemini did not finish before the progress or total time limit. Check the last tool result before continuing; split large writes into sections.';
+  if (error?.code === 'INVALID_TOOL_JSON') {
+    const reason = error?.toolProtocolReason || error?.nativeEvidence?.toolProtocolReason;
+    return `Gemini emitted an invalid JSON tool_call block${reason ? ` (${reason})` : ''} after automatic recovery retries. Split large file writes or shell payloads into smaller sections with properly escaped JSON strings.`;
+  }
+  if (error?.code === 'TRUNCATED_TOOL_CALL') {
+    return 'Gemini truncated a tool_call block before closing the fence after automatic recovery retries. Split large writes into smaller self-contained sections (under ~12 KB per call).';
+  }
+  if (error?.code === 'TOOL_SIZE_LIMIT' && error?.status === 502) {
+    return 'Gemini exceeded the tool_call size or call-count limit. Split large file writes into smaller sections and emit fewer calls per turn.';
+  }
+  if (error?.code === 'EMPTY_NATIVE_RESPONSE') {
+    return 'Gemini completed the turn without visible text or tool calls after automatic recovery.';
+  }
+  if (error?.code === 'NATIVE_SOFT_ERROR_RESPONSE') {
+    return 'Gemini returned a generic error message instead of answering after automatic recovery.';
+  }
+  const ev = error?.nativeEvidence;
+  if (error?.code === 'NATIVE_CONNECTION_FAILED') {
+    const frames = Number.isInteger(ev?.frameCount) && ev.frameCount > 0 ? ` after ${ev.frameCount} upstream frames` : '';
+    const goaway = Number.isInteger(ev?.http2GoawayCode)
+      ? ` via HTTP/2 GOAWAY code ${ev.http2GoawayCode}${ev.http2GoawayDebugData ? ` (${ev.http2GoawayDebugData})` : ''}`
+      : '';
+    return `Gemini HTTP/2 connection dropped${goaway}${frames} (NATIVE_CONNECTION_FAILED).`;
+  }
+  if (error?.code === 'NATIVE_STREAM_RESET') {
+    const rst = Number.isInteger(ev?.http2ResetCode) ? ` (RST_STREAM code ${ev.http2ResetCode})` : '';
+    return `Gemini upstream reset the HTTP/2 stream${rst} (NATIVE_STREAM_RESET).`;
+  }
+  if (error?.code === 'NATIVE_STREAM_CLOSED_EARLY') {
+    return 'Gemini upstream closed the HTTP/2 stream before finishing the response (NATIVE_STREAM_CLOSED_EARLY).';
+  }
+  if (error?.code === 'NATIVE_STREAM_FAILED') {
+    return 'Gemini HTTP/2 stream failed during generation (NATIVE_STREAM_FAILED).';
+  }
+  if (error?.code === 'NATIVE_UPSTREAM_UNAVAILABLE') {
+    return 'Gemini upstream service is temporarily unavailable (NATIVE_UPSTREAM_UNAVAILABLE).';
+  }
+  if (error?.code === 'NATIVE_HTTP_REJECTED') {
+    const st = Number.isInteger(ev?.upstreamHttpStatus) ? ` (HTTP ${ev.upstreamHttpStatus})` : '';
+    return `Gemini upstream rejected the HTTP/2 request${st} (NATIVE_HTTP_REJECTED).`;
+  }
+  if (error?.code === 'NATIVE_TURN_FAILED') {
+    const grpc = Number.isInteger(ev?.grpcStatus) && ev.grpcStatus !== 0 ? ` (gRPC status ${ev.grpcStatus})` : '';
+    const detail = typeof ev?.upstreamMessage === 'string' && ev.upstreamMessage.trim() ? `: ${ev.upstreamMessage.trim().slice(0, 160)}` : '';
+    return `Gemini upstream failed the generation turn${grpc}${detail} (NATIVE_TURN_FAILED).`;
+  }
+  if (error?.code === 'NATIVE_RESPONSE_LIMIT' || error?.code === 'NATIVE_RECEIVE_LIMIT') {
+    return `Gemini upstream response exceeded the safety size limit (${error.code}).`;
+  }
   return error?.upstreamMessage ? `${error.code || 'UPSTREAM_ERROR'}: ${error.upstreamMessage}` : error?.message || error?.code || 'Generation failed';
 }
 
@@ -110,7 +159,12 @@ export function createOpenCodeFetch({
   fallbackFetch = globalThis.fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   progressTimeoutMs = Math.min(300_000,timeoutMs),
+  maxTransportRetryElapsedMs = Math.min(180_000, Math.floor(timeoutMs / 2)),
+  minRetryRemainingMs = Math.min(30_000, Math.floor(timeoutMs / 4)),
   keepaliveMs = KEEPALIVE_INTERVAL_MS,
+  postOutputIdleMs,
+  postOutputToolIdleMs,
+  preToolTextHoldBytes,
 } = {}) {
   if (typeof resolveAccessToken !== 'function') {
     throw new TypeError('resolveAccessToken is required');
@@ -120,12 +174,24 @@ export function createOpenCodeFetch({
 
   async function runWithRetry({ rawBody, headers, requestedModel, signal, onDelta, getOutputCommitState, onModelResolved, measuredInput }) {
     let attempts = 0;
+    const kindRetries = new Map();
     let recoveryCode;
     let recoveryReason;
     let authRefreshed = false;
     let pinnedAccountEpoch;
+    const requestDeadline = Date.now() + timeoutMs;
 
     while (true) {
+      const attemptStartedAt = Date.now();
+      const remainingMs = requestDeadline - attemptStartedAt;
+      if (remainingMs <= 0) {
+        throw Object.assign(new Error('Gemini did not finish before the total request time limit.'), {
+          code: 'NATIVE_TURN_TIMEOUT',
+          status: 504,
+        });
+      }
+      const attemptTimeoutMs = Math.min(timeoutMs, Math.max(1, Math.floor(remainingMs)));
+      const attemptProgressTimeoutMs = Math.min(progressTimeoutMs, attemptTimeoutMs);
       let currentToken;
       let currentTier;
       let currentEpoch;
@@ -170,6 +236,14 @@ export function createOpenCodeFetch({
         delete payload.thinking_level;
         delete payload.reasoning_effort;
         delete payload.reasoning;
+      } else if (
+        payload.response_format &&
+        payload.thinking_level === undefined &&
+        payload.reasoning_effort === undefined &&
+        payload.reasoning?.effort === undefined &&
+        (!Array.isArray(payload.tools) || payload.tools.length === 0)
+      ) {
+        payload.thinking_level = 1;
       }
       onModelResolved?.(effectiveModel);
 
@@ -181,7 +255,7 @@ export function createOpenCodeFetch({
           blobCache,
           modelAlias: payload.model,
           allowAutoModel: isAuto,
-          timeoutMs,
+          timeoutMs: attemptTimeoutMs,
         },
       );
 
@@ -212,23 +286,31 @@ export function createOpenCodeFetch({
           recoveryCode,
           recoveryReason,
           getOutputCommitState,
-          timeoutMs,
-          progressTimeoutMs,
+          timeoutMs: attemptTimeoutMs,
+          progressTimeoutMs: attemptProgressTimeoutMs,
+          ...(postOutputIdleMs !== undefined ? { postOutputIdleMs } : {}),
+          ...(postOutputToolIdleMs !== undefined ? { postOutputToolIdleMs } : {}),
+          ...(preToolTextHoldBytes !== undefined ? { preToolTextHoldBytes } : {}),
         });
       } catch (err) {
+        const attemptElapsedMs = Date.now() - attemptStartedAt;
+        const remainingAfterMs = requestDeadline - Date.now();
         const commitState = getOutputCommitState();
         const committed = commitState.publishedBytes > 0 || commitState.toolCallCount > 0;
         if (!committed && !signal?.aborted) {
-          if ((err?.code === 'NATIVE_PERMISSION_OR_AUTH' || err?.code === 'NATIVE_AUTH_REJECTED') && !authRefreshed) {
+          if ((err?.code === 'NATIVE_PERMISSION_OR_AUTH' || err?.code === 'NATIVE_AUTH_REJECTED') && !authRefreshed && remainingAfterMs >= Math.min(1000, minRetryRemainingMs)) {
             authRefreshed = true;
             continue;
           }
           const kind = automaticRecoveryKind(err, payload.model, { allowAutoModel: isAuto });
-          const maxRetries = kind === 'tool_protocol' || kind === 'structured_output' ? 2 : 1;
-          if (kind && kind !== 'quota' && attempts < maxRetries) {
+          const kindLimit = kind === 'tool_protocol' || kind === 'structured_output' ? 2 : 1;
+          const usedForKind = kindRetries.get(kind) ?? 0;
+          const transportTooLong = kind === 'transport' && attemptElapsedMs >= maxTransportRetryElapsedMs;
+          if (kind && kind !== 'quota' && !transportTooLong && remainingAfterMs >= minRetryRemainingMs && attempts < 2 && usedForKind < kindLimit) {
             attempts++;
+            kindRetries.set(kind, usedForKind + 1);
             recoveryCode = err.code;
-            recoveryReason = err.toolProtocolReason ?? err.nativeEvidence?.toolProtocolReason ?? null;
+            recoveryReason = err.toolProtocolReason ?? err.nativeEvidence?.toolProtocolReason ?? (err.preToolOutputIdleStall ? 'pre_tool_output_idle' : null);
             continue;
           }
         }

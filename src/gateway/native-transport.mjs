@@ -22,8 +22,9 @@ import { PROMPT_MAX_BYTES } from "../openai-contract.mjs";
 import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS } from './native-response-limits.mjs';
 import { observeNative } from './native-diagnostic.mjs';
 import { connectHttp2 } from './outbound-proxy.mjs';
-export const DEFAULT_HTTP2_PING_INTERVAL_MS = 15_000;
+export const DEFAULT_HTTP2_PING_INTERVAL_MS = 45_000;
 export const DEFAULT_HTTP2_PING_TIMEOUT_MS = 30_000;
+export const DEFAULT_HTTP2_MAX_PINGS_WITHOUT_DATA = 16;
 export const MIN_CONNECT_ATTEMPT_TIMEOUT_MS = 5000;
 // Node v22 defaults Happy Eyeballs per-family attempt timeout to 250ms, which aborts
 // IPv4 connects over high-RTT VPN tunnels when IPv6 returns immediate EHOSTUNREACH.
@@ -58,6 +59,7 @@ export function openDirectTurn(
     timeoutMs = 180000,
     pingIntervalMs = DEFAULT_HTTP2_PING_INTERVAL_MS,
     pingTimeoutMs = DEFAULT_HTTP2_PING_TIMEOUT_MS,
+    maxPingsWithoutData = DEFAULT_HTTP2_MAX_PINGS_WITHOUT_DATA,
     signal,
     allowNativeTools = false,
     emitHeaders = false,
@@ -135,6 +137,7 @@ export function openDirectTurn(
     pingTimer = null,
     pingAckTimer = null,
     pingInFlight = false,
+    pingsSent = 0,
     lastInboundAt = Date.now(),
     closed = false,
     ended = false,
@@ -144,6 +147,8 @@ export function openDirectTurn(
     grpcStatus = null,
     grpcMessage = null,
     http2ResetCode = null,
+    goawayCode = null,
+    goawayDebugData = null,
     received = 0,
     queued = 0;
   const items = [],
@@ -168,7 +173,7 @@ export function openDirectTurn(
   const socketClose = () => connectionEnded('close');
   const stopPing = () => {
     if (pingTimer) {
-      clearInterval(pingTimer);
+      clearTimeout(pingTimer);
       pingTimer = null;
     }
     if (pingAckTimer) {
@@ -309,65 +314,97 @@ export function openDirectTurn(
       detachSocketListeners();
     }
     client.on("error", () => fail("NATIVE_CONNECTION_FAILED"));
-    if (diagnostic) client.on('goaway', code => note('peer_goaway', { goawayCode: code }));
+    client.on('goaway', (code, _lastStreamId, opaqueData) => {
+      if (Number.isInteger(code) && code >= 0 && code <= 0xffffffff) goawayCode = code;
+      if (opaqueData && opaqueData.length > 0) {
+        const cleaned = Buffer.from(opaqueData).subarray(0, 64).toString('utf8').replace(/[^A-Za-z0-9_.: -]/g, '').trim();
+        if (cleaned) goawayDebugData = cleaned;
+      }
+      note('peer_goaway', { ...(goawayCode !== null ? { goawayCode } : {}) });
+    });
     if (Number.isInteger(pingIntervalMs) && pingIntervalMs > 0 && typeof client.ping === "function") {
       let pingSeq = 0, activePingSeq = 0;
-      pingTimer = setInterval(() => {
-        if (closed || ended || client.closed || client.destroyed || client.connecting || pingInFlight) return;
-        const seq = ++pingSeq;
-        activePingSeq = seq;
-        const pingStartedAt = Date.now();
-        pingInFlight = true;
-        let pingQueued = true;
-        let sent = false;
-        try {
-          sent = client.ping((err) => {
-            if (!pingQueued || seq !== activePingSeq) return;
-            if (pingAckTimer) {
-              clearTimeout(pingAckTimer);
-              pingAckTimer = null;
-            }
-            pingInFlight = false;
-            if (closed || ended) return;
-            if (err) {
-              if (err.code === 'ERR_HTTP2_PING_CANCEL') return;
-              note('transport_ping_timeout');
-              fail('NATIVE_CONNECTION_FAILED');
-              return;
-            }
-            lastInboundAt = Date.now();
-          });
-        } catch {
-          pingQueued = false;
-          if (activePingSeq === seq) activePingSeq = 0;
-          pingInFlight = false;
-          return;
-        }
-        if (sent === false) {
-          pingQueued = false;
-          if (activePingSeq === seq) activePingSeq = 0;
-          pingInFlight = false;
-          return;
-        }
-        if (Number.isInteger(pingTimeoutMs) && pingTimeoutMs > 0 && !closed && !ended && pingInFlight && activePingSeq === seq) {
-          const armAckWatchdog = (delayMs) => {
-            pingAckTimer = setTimeout(() => {
-              pingAckTimer = null;
-              if (closed || ended || !pingInFlight || activePingSeq !== seq) return;
-              const idleSinceInbound = Date.now() - lastInboundAt;
-              if (lastInboundAt >= pingStartedAt && idleSinceInbound < pingTimeoutMs) {
-                armAckWatchdog(Math.max(1, pingTimeoutMs - idleSinceInbound));
+      const schedulePing = (delayMs) => {
+        if (closed || ended || client.closed || client.destroyed) return;
+        if (Number.isInteger(maxPingsWithoutData) && maxPingsWithoutData > 0 && pingsSent >= maxPingsWithoutData) return;
+        if (pingTimer) clearTimeout(pingTimer);
+        pingTimer = setTimeout(() => {
+          pingTimer = null;
+          if (closed || ended || client.closed || client.destroyed) return;
+          if (client.connecting || pingInFlight) {
+            schedulePing(Math.min(pingIntervalMs, 5_000));
+            return;
+          }
+          // Only probe when the inbound stream has actually been idle; Google GFE
+          // closes half-closed gRPC connections with GOAWAY(11, too_many_pings) after 22 pings.
+          const idleSinceInbound = Date.now() - lastInboundAt;
+          if (idleSinceInbound < pingIntervalMs) {
+            schedulePing(Math.max(1, pingIntervalMs - idleSinceInbound));
+            return;
+          }
+          if (Number.isInteger(maxPingsWithoutData) && maxPingsWithoutData > 0 && pingsSent >= maxPingsWithoutData) return;
+          const seq = ++pingSeq;
+          activePingSeq = seq;
+          const pingStartedAt = Date.now();
+          pingInFlight = true;
+          pingsSent++;
+          let pingQueued = true;
+          let sent = false;
+          try {
+            sent = client.ping((err) => {
+              if (!pingQueued || seq !== activePingSeq) return;
+              if (pingAckTimer) {
+                clearTimeout(pingAckTimer);
+                pingAckTimer = null;
+              }
+              pingInFlight = false;
+              if (closed || ended) return;
+              if (err) {
+                if (err.code === 'ERR_HTTP2_PING_CANCEL') return;
+                note('transport_ping_timeout');
+                fail('NATIVE_CONNECTION_FAILED');
                 return;
               }
-              note('transport_ping_timeout');
-              fail('NATIVE_CONNECTION_FAILED');
-            }, delayMs);
-            pingAckTimer.unref();
-          };
-          armAckWatchdog(pingTimeoutMs);
-        }
-      }, pingIntervalMs);
-      pingTimer.unref();
+              lastInboundAt = Date.now();
+              schedulePing(pingIntervalMs);
+            });
+          } catch {
+            pingQueued = false;
+            pingsSent--;
+            if (activePingSeq === seq) activePingSeq = 0;
+            pingInFlight = false;
+            schedulePing(pingIntervalMs);
+            return;
+          }
+          if (sent === false) {
+            pingQueued = false;
+            pingsSent--;
+            if (activePingSeq === seq) activePingSeq = 0;
+            pingInFlight = false;
+            schedulePing(pingIntervalMs);
+            return;
+          }
+          if (Number.isInteger(pingTimeoutMs) && pingTimeoutMs > 0 && !closed && !ended && pingInFlight && activePingSeq === seq) {
+            const armAckWatchdog = (ackDelayMs) => {
+              pingAckTimer = setTimeout(() => {
+                pingAckTimer = null;
+                if (closed || ended || !pingInFlight || activePingSeq !== seq) return;
+                const idleNow = Date.now() - lastInboundAt;
+                if (lastInboundAt >= pingStartedAt && idleNow < pingTimeoutMs) {
+                  armAckWatchdog(Math.max(1, pingTimeoutMs - idleNow));
+                  return;
+                }
+                note('transport_ping_timeout');
+                fail('NATIVE_CONNECTION_FAILED');
+              }, ackDelayMs);
+              pingAckTimer.unref();
+            };
+            armAckWatchdog(pingTimeoutMs);
+          }
+        }, Math.max(1, delayMs));
+        pingTimer.unref();
+      };
+      schedulePing(pingIntervalMs);
     }
     request = client.request({
       ":method": "POST",
@@ -439,6 +476,8 @@ export function openDirectTurn(
       grpcStatus,
       ...(grpcMessage ? { grpcMessage } : {}),
       ...(http2ResetCode !== null ? { http2ResetCode } : {}),
+      ...(goawayCode !== null ? { goawayCode } : {}),
+      ...(goawayDebugData ? { goawayDebugData } : {}),
       ...(connectionEnd ? { connectionEndObserved: true } : {}),
       ...(streamCloseCode !== null ? { streamCloseCode } : {}),
       ended,

@@ -1,6 +1,6 @@
 {
   "name": "magpie-gemini-app",
-  "version": "0.1.7-magpie.4",
+  "version": "0.1.7-magpie.8",
   "description": "Community fork of opencode-gemini-app (0.1.7) enhanced for Magpie and OpenCode: zero-dependency native Google Gemini HTTP/2 provider plugin with OAuth login, quota windows, 8x default concurrency, local Codex continuation, and long-output timeout protection.",
   "type": "module",
   "main": "./extensions/opencode/index.js",

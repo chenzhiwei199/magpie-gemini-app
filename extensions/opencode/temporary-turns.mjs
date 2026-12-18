@@ -14,11 +14,11 @@ export function temporaryTurns() {
   return {
     begin(headers, epoch, body, signal, note = () => {}, referencesAllowed = false) {
       const id = headers.get('x-magpie-session');
-      if (body.model !== 'gemini-neon') return;
+      if (body.model !== 'gemini-neon' && body.model !== 'gemini-carbon') return;
       if (headers.get('x-magpie-caller-agent') !== 'codex') { note('caller'); return; }
       if (headers.has('x-magpie-caller-via')) { note('remote'); return; }
       if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id ?? '')) { note('session_id'); return; }
-      const key = JSON.stringify([id, headers.get('x-magpie-subagent')]);
+      const key = JSON.stringify([id, headers.get('x-magpie-subagent'), body.model]);
       const skip = epoch === undefined ? 'account' : body.native_search ? 'native_search' : null;
       if (skip) { note(skip); return; }
       // Remote image URLs can change even when their spelling does not.

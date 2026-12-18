@@ -5,9 +5,9 @@ import { VIRTUAL_BASE_URL } from '../extensions/opencode/models.js';
 import { lengthDelimited as field, varintField as uint } from '../native-wire/protobuf.mjs';
 import { normalizeChatRequest, CANONICAL_BUILT } from '../src/openai-contract.mjs';
 
-const wait = 'mcp__example_svc__worker_wait';
-const read = 'mcp__example_svc__project_read';
-const rejection = 'unsupported call: mcp__example_svcworker_wait';
+const wait = 'mcp__liandan_v2__worker_wait';
+const read = 'mcp__liandan_v2__project_read';
+const rejection = 'unsupported call: mcp__liandan_v2worker_wait';
 const offered = [wait, read, 'tool_search', 'exec_command'];
 const tools = offered.map(name => ({ type: 'function', function: { name, parameters: { type: 'object', properties: {} } } }));
 const user = content => ({ role: 'user', content });

@@ -15,6 +15,7 @@ export const NATIVE_DIAGNOSTIC_LIMITS = Object.freeze({
 });
 const L = NATIVE_DIAGNOSTIC_LIMITS;
 const eventNames = new Set(['provider_stop', 'provider_cleanup', 'provider_success', 'provider_failure',
+  'upload_ready', 'model_verified', 'first_native_text', 'model_complete',
   'early_stop_post_tool_hallucination', 'early_stop_post_tool_error',
   'post_complete_idle_finish', 'post_complete_idle_timeout', 'post_tool_error_idle_finish',
   'post_tool_idle_timeout', 'post_output_idle_timeout',

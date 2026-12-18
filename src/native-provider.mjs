@@ -9,7 +9,7 @@ import { decodeClientGenerateResponse, decodeContinuationResponse } from '../nat
 import { ProtocolError, protocolError, compileToolPolicy, createToolCallSplitter, validateToolCompletion, flattenMessages } from './tool-protocol.mjs';
 import { MODEL_ALIASES, MODEL_MODES, MODEL_SPECS, NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, writeChatResponse, writeResponsesResponse } from './openai-contract.mjs';
 import { RESPONSE_TOOL_IDENTITIES } from './responses-tool-namespaces.mjs';
-import { safeNativeEvidence } from './gateway/native-evidence.mjs';
+import { hasHydrogenAttribution, namedAttribution, safeNativeEvidence } from './gateway/native-evidence.mjs';
 import { decodePassiveQuota, mergeQuotaObservation } from './gateway/quota.mjs';
 import { uploadNativeImages, createImageBlobCache } from './gateway/image-upload.mjs';
 import { downloadRemoteImages } from './gateway/image-download.mjs';
@@ -37,8 +37,6 @@ const failWithEvidence = (code, evidence) => {
   throw Object.assign(protocolError(code, 502), { nativeEvidence: evidence });
 };
 const utf8 = new TextDecoder('utf-8', { fatal: true });
-const HYDROGEN_ATTRIBUTION = /\bhydrogen\b/i;
-const NEON_ATTRIBUTION = /\bneon\b/i;
 const ASYNC_DEEP_THINK_PLACEHOLDER_RE = /^\s*I'm on it\.\s*Responses with Deep Think can take some time, so check back in a bit\.\s*https?:\/\/googleusercontent\.com\/agentic_processing_chip\/\d+\s*$/i;
 const CLOSING_FENCE_LINE_RE = /^ {0,3}`{3,}/;
 const PENDING_TOOL_OPEN_RE = /^ {0,3}`{3,}[ \t]*t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?[ \t]*$/;
@@ -69,9 +67,16 @@ export function selectIdleDeadline(facts, now = Date.now()) {
     return { kind: 'post_complete', ms: completeRemaining };
   }
   if (facts.hasLiveCalls && !facts.streamingTool) {
+    if (facts.postToolIdleMs === null) return { kind: 'post_tool', ms: null };
+    const progressAnchor = facts.lastGenerationProgressAt ?? facts.lastTextProgressAt;
+    const idleRemaining = Math.max(0, facts.postToolIdleMs - elapsed(progressAnchor));
+    const maxHoldMs = facts.maxPostToolThoughtHoldMs;
+    const capRemaining = (maxHoldMs !== null && maxHoldMs !== undefined && facts.lastTextProgressAt !== null && facts.lastTextProgressAt !== undefined)
+      ? Math.max(0, maxHoldMs - elapsed(facts.lastTextProgressAt))
+      : null;
     return {
       kind: 'post_tool',
-      ms: facts.postToolIdleMs === null ? null : Math.max(0, facts.postToolIdleMs - elapsed(facts.lastTextProgressAt)),
+      ms: capRemaining === null ? idleRemaining : Math.min(idleRemaining, capRemaining),
     };
   }
   if (facts.cleanOutput) {
@@ -117,11 +122,13 @@ function frameInfo(bytes, onHandle) {
   if (!client) return null;
   const fields = parse(client.payload);
   // Ambiguous evidence must not be resolved by a decoder's first/last field rule.
-  for (const n of [1, 9, 11, 30, 31, 41, 42]) one(fields, n);
-  const attribution = one(fields, 30);
-  if (attribution) {
-    if (attribution.wire !== 2 || attribution.payload.length > 4096) fail('INVALID_NATIVE_RESPONSE');
-    try { utf8.decode(attribution.payload); } catch { fail('INVALID_NATIVE_RESPONSE'); }
+  for (const n of [1, 9, 11, 30, 31, 41, 42, 52]) one(fields, n);
+  for (const n of [30, 52]) {
+    const label = one(fields, n);
+    if (label) {
+      if (label.wire !== 2 || label.payload.length > 4096) fail('INVALID_NATIVE_RESPONSE');
+      try { utf8.decode(label.payload); } catch { fail('INVALID_NATIVE_RESPONSE'); }
+    }
   }
   const info = decodeClientGenerateResponse(client.payload);
   if (info.hasToolOperations) fail('UNSUPPORTED_NATIVE_TOOL_EVENT');
@@ -174,7 +181,7 @@ const validateIdleMs = (value, name) => {
 const IDLE_TIMEOUT_SENTINEL = Symbol('IDLE_TIMEOUT_SENTINEL');
 
 export class NativeDirectProvider {
-  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
+  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, maxPostToolThoughtHoldMs = undefined, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
     if (!authManager || typeof authManager.getValidAccessToken !== 'function') throw new TypeError('authManager.getValidAccessToken required');
     if (typeof openTurn !== 'function') throw new TypeError('openTurn required');
     if (typeof uploadImages !== 'function') throw new TypeError('uploadImages required');
@@ -182,6 +189,9 @@ export class NativeDirectProvider {
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) throw new TypeError('invalid timeout');
     const resolvedPostCompleteGraceMs = validateIdleMs(postCompleteGraceMs, 'postCompleteGraceMs');
     const resolvedPostToolIdleMs = validateIdleMs(postToolIdleMs, 'postToolIdleMs');
+    const resolvedMaxPostToolThoughtHoldMs = maxPostToolThoughtHoldMs === undefined
+      ? undefined
+      : validateIdleMs(maxPostToolThoughtHoldMs, 'maxPostToolThoughtHoldMs');
     const resolvedPostOutputIdleMs = validateIdleMs(postOutputIdleMs, 'postOutputIdleMs');
     const resolvedPostOutputToolIdleMs = postOutputToolIdleMs === undefined
       ? undefined
@@ -197,6 +207,7 @@ export class NativeDirectProvider {
     this.authManager = authManager; this.openTurn = openTurn; this.uploadImages = uploadImages; this.timeoutMs = timeoutMs;
     this.postCompleteGraceMs = resolvedPostCompleteGraceMs;
     this.postToolIdleMs = resolvedPostToolIdleMs;
+    this.maxPostToolThoughtHoldMs = resolvedMaxPostToolThoughtHoldMs;
     this.postOutputIdleMs = resolvedPostOutputIdleMs;
     this.postOutputToolIdleMs = resolvedPostOutputToolIdleMs;
     this.maxPostOutputThoughtHoldMs = resolvedMaxPostOutputThoughtHoldMs;
@@ -208,11 +219,14 @@ export class NativeDirectProvider {
     this.modelAlias = resolvedAlias; this.continuationEnabled = false;
   }
 
-  async #resolveImageAttachments(accountId, token, images, { signal, timeoutMs, bypassCache = false } = {}) {
+  async #resolveImageAttachments(accountId, token, images, { signal, timeoutMs, bypassCache = false, accountScope } = {}) {
     if (!images.length) return { attachments: [], usedCachedKeys: [], documentUploaded:0, documentReused:0 };
     const uploadTimeoutMs = Math.min(timeoutMs, 180000);
     const cache = !bypassCache ? this.blobCache : null;
-    const scope = `${accountId}:${crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16)}`;
+    const scopeSuffix = typeof accountScope === 'string' && accountScope.length > 0
+      ? accountScope
+      : crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 16);
+    const scope = `${accountId}:${scopeSuffix}`;
     const keys = images.map(img => (this.blobCache && Buffer.isBuffer(img.data) ? this.blobCache.keyOf(scope, img.mimeType, img.data) : null));
     const attachments = new Array(images.length);
     const usedCachedKeys = [];
@@ -353,6 +367,9 @@ export class NativeDirectProvider {
     const postToolIdleMs = context.postToolIdleMs === undefined
       ? this.postToolIdleMs
       : validateIdleMs(context.postToolIdleMs, 'postToolIdleMs');
+    const configuredMaxPostToolThoughtHoldMs = context.maxPostToolThoughtHoldMs !== undefined
+      ? validateIdleMs(context.maxPostToolThoughtHoldMs, 'maxPostToolThoughtHoldMs')
+      : this.maxPostToolThoughtHoldMs;
     const postOutputIdleMs = context.postOutputIdleMs === undefined
       ? this.postOutputIdleMs
       : validateIdleMs(context.postOutputIdleMs, 'postOutputIdleMs');
@@ -424,16 +441,18 @@ export class NativeDirectProvider {
     const progressTimer = context.progressTimeoutMs < timeoutMs
       ? setTimeout(() => stop(protocolError('NATIVE_TURN_TIMEOUT', 504)), context.progressTimeoutMs) : null;
     let textHighWater = 0, modelThoughtHighWater = 0, progressAnnounced = false;
+    let modelVerifiedObserved = false, nativeTextObserved = false, modelCompleteObserved = false;
     const seenThoughtSteps = new Set();
     let pendingThoughtStepKey = null;
     const bounded = promise => Promise.race([promise, deadline]);
     const requiresHydrogen = body.model === 'gemini-hydrogen';
-    const requiresNeon = body.model === 'gemini-neon';
+    const expectedName = body.model === 'gemini-neon' ? '4 Neon' : body.model === 'gemini-carbon' ? '4 Carbon' : null;
     let rawText = '', frames = 0, received = 0, observedMode = null, observedThinking = null;
     let modelComplete = false, modelCompleteAt = null, lastTextProgressAt = null, lastGenerationProgressAt = null, ended = false, grpc = null, httpStatus = null, downgrade = false, phase = 'auth';
     let thoughtHighWaterBytes = 0, allowThoughtRebase = false;
     let observedFallback = null, downgradeReason = null, observedAttribution = null;
-    const attributionMatches = value => (!requiresHydrogen || HYDROGEN_ATTRIBUTION.test(value ?? '')) && (!requiresNeon || NEON_ATTRIBUTION.test(value ?? ''));
+    const attributionMatches = value => expectedName !== null ? namedAttribution(value) === expectedName
+      : !requiresHydrogen || hasHydrogenAttribution(value);
     const attributionVerified = () => attributionMatches(observedAttribution);
     let snapshotId = null, revisionCount = 0, quotaObservation = null, quotaFrames = 0;
     let emptyResponseReason = null, outputObserved = false, responseLimitReason = null, outputFailureReason = null;
@@ -604,7 +623,8 @@ export class NativeDirectProvider {
       if (controller.signal.aborted) await deadline;
       phase = 'upload';
       const attachmentScope=refs?`${accountId}\0${session.scope}`:accountId;
-      let { attachments, usedCachedKeys, documentUploaded, documentReused } = await bounded(this.#resolveImageAttachments(attachmentScope, token, images, { signal: controller.signal, timeoutMs }));
+      let { attachments, usedCachedKeys, documentUploaded, documentReused } = await bounded(this.#resolveImageAttachments(attachmentScope, token, images, { signal: controller.signal, timeoutMs, accountScope: context.accountScope }));
+      note('upload_ready');
       if (controller.signal.aborted) await deadline;
       // The product injects its independent transport; historical research ledgers are untouched.
       const STALE_BLOB_CODES = new Set(['NATIVE_HTTP_REJECTED', 'NATIVE_INVALID_STATUS', 'NATIVE_PRECONDITION_REQUIRED', 'NATIVE_TURN_FAILED']);
@@ -687,6 +707,12 @@ export class NativeDirectProvider {
         const snap = (verified && !liveToolError) ? classifyIdleSnapshot() : { kind: 'none' };
         const hasParsedCalls = liveCalls.length > 0 || snap.hasCalls === true;
         const awaitingOptionalTool = policy.enabled && policy.choice === 'auto' && !hasParsedCalls;
+        const effectivePostToolIdleMs = deferCalls && session?.commit && nextHandle && hasParsedCalls &&
+          !liveToolError && snap.kind !== 'closed_tool_error' &&
+          context.postToolIdleMs === undefined && postToolIdleMs === 6000 ? 15000 : postToolIdleMs;
+        const effectiveMaxPostToolThoughtHoldMs = configuredMaxPostToolThoughtHoldMs !== undefined
+          ? configuredMaxPostToolThoughtHoldMs
+          : (effectivePostToolIdleMs === null ? null : Math.min(600_000, effectivePostToolIdleMs * 4));
         const { kind: idleKind, ms: idleMs } = selectIdleDeadline({
           verified,
           hasText: rawText.trim().length > 0,
@@ -708,9 +734,8 @@ export class NativeDirectProvider {
             ? 15000 : postCompleteGraceMs,
           // A parsed, deferred call is not a completed turn. Give a real
           // continuation candidate the same bounded wait as its trailers.
-          postToolIdleMs: deferCalls && session?.commit && nextHandle && hasParsedCalls &&
-            !liveToolError && snap.kind !== 'closed_tool_error' &&
-            context.postToolIdleMs === undefined && postToolIdleMs === 6000 ? 15000 : postToolIdleMs,
+          postToolIdleMs: effectivePostToolIdleMs,
+          maxPostToolThoughtHoldMs: effectiveMaxPostToolThoughtHoldMs,
           postOutputIdleMs,
           postOutputToolIdleMs,
           maxPostOutputThoughtHoldMs,
@@ -803,9 +828,17 @@ export class NativeDirectProvider {
           if (frameMode !== null && frameMode !== undefined && (frameMode !== 0 || hasContentOrComplete || observedMode === null)) {
             observedMode = frameMode;
           }
-          if (frameResolved && info.attribution !== null && info.attribution.length > 0) {
-            observedAttribution = info.attribution;
-            if (!attributionMatches(info.attribution)) downgrade = true;
+          const hasAttribution = info.attribution !== null && info.attribution.length > 0;
+          const hasDisplayName = info.modelDisplayName !== null && info.modelDisplayName !== undefined && info.modelDisplayName.length > 0;
+          if (frameResolved && (hasAttribution || hasDisplayName)) {
+            if (hasAttribution) {
+              observedAttribution = info.attribution;
+              if (!attributionMatches(info.attribution)) downgrade = true;
+            }
+            if (hasDisplayName) {
+              if (!hasAttribution) observedAttribution = info.modelDisplayName;
+              if (!attributionMatches(info.modelDisplayName)) downgrade = true;
+            }
           }
           // Final generate evidence must name the requested mode unless auto selection is enabled.
           // Prior proven rejection is sticky; an unresolved zero is not a proven downgrade.
@@ -879,6 +912,22 @@ export class NativeDirectProvider {
           const frameModelThoughtBytes = info.outputShape?.modelThoughtBytes ?? info.outputShape?.nativeThoughtBytes ?? 0;
           const thoughtStepKey = info.outputShape?.thoughtStepKey ?? null;
           const verifiedModel = !downgrade && !outputShape.nativeRefusalPresent && modeMatches(observedMode) && attributionVerified();
+          if (verifiedModel && !modelVerifiedObserved) {
+            modelVerifiedObserved = true;
+            note('model_verified');
+          }
+          if (verifiedModel && rawText.length > 0 && !nativeTextObserved) {
+            nativeTextObserved = true;
+            note('first_native_text');
+          }
+          if (verifiedModel && modelComplete && !modelCompleteObserved) {
+            modelCompleteObserved = true;
+            note('model_complete');
+          }
+          if (verifiedModel && context.incrementalOutput === true && !progressAnnounced) {
+            progressAnnounced = true;
+            await deliver({ modelProgress: true });
+          }
           let thoughtStepProgressed = false;
           if (thoughtStepKey !== null && !seenThoughtSteps.has(thoughtStepKey)) {
             if (verifiedModel) {
@@ -904,10 +953,6 @@ export class NativeDirectProvider {
             textHighWater = Math.max(textHighWater, rawText.length);
             modelThoughtHighWater = Math.max(modelThoughtHighWater, frameModelThoughtBytes);
             progressTimer?.refresh();
-            if (context.incrementalOutput === true && !progressAnnounced && (rawText.length > 0 || thoughtProgressed)) {
-              progressAnnounced = true;
-              await deliver({ modelProgress: true });
-            }
           }
           if (textProgressed) {
             // Keep allowThoughtRebase armed if this text-progress frame also carried the tail
@@ -1028,7 +1073,7 @@ export class NativeDirectProvider {
           try { turn?.cancel(); } catch {}
           turn = null; iterator = null; ended = false; grpc = null; httpStatus = null;
           phase = 'upload';
-          ({ attachments, usedCachedKeys, documentUploaded, documentReused } = await bounded(this.#resolveImageAttachments(attachmentScope, token, images, { signal: controller.signal, timeoutMs, bypassCache: true })));
+          ({ attachments, usedCachedKeys, documentUploaded, documentReused } = await bounded(this.#resolveImageAttachments(attachmentScope, token, images, { signal: controller.signal, timeoutMs, bypassCache: true, accountScope: context.accountScope })));
           if (controller.signal.aborted) await deadline;
         }
       }
@@ -1189,6 +1234,10 @@ export class NativeDirectProvider {
         frameCount: frames, receivedBytes: transport.receivedBytes ?? received,
         observedMode, observedThinking,
         fallback: observedFallback, downgradeReason,
+        ...(safe.code === 'MODEL_DOWNGRADE_REJECTED' ? {
+          requestedMode: modeCategory,
+          modelAttribution: observedAttribution === null ? 'missing' : attributionVerified() ? 'matched' : 'different',
+        } : {}),
         toolProtocolReason: safe.toolProtocolReason,
         ...((readExit === 'deferred_tool_error' || (readExit === 'complete_grace' && phase === 'validate' && TOOL_ERRORS.has(safe.code))) ? { toolErrorEarlyStop: true } : {}),
         ...(outputObserved ? { nativeTextBytes: Buffer.byteLength(rawText), ...outputShape,

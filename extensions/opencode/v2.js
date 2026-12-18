@@ -11,7 +11,7 @@ import { decodeSubscription as defaultDecodeSubscription } from '../../src/gatew
 import { identifyGoogleAccount as defaultIdentifyGoogleAccount } from '../../src/gateway/oauth-identity.mjs';
 import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.mjs';
 import { resolveOAuthConfig } from '../pi/auth.js';
-import { PROVIDER_ID, PROVIDER_NAME, buildOpenCodeV2Models } from './models.js';
+import { PROVIDER_ID, PROVIDER_NAME, buildOpenCodeV2Models, namedModelUnavailable } from './models.js';
 import { createOpenCodeFetch } from './fetch.js';
 
 export const OPENCODE_V2_PLUGIN_ID = 'opencode-gemini-app';
@@ -958,9 +958,8 @@ export function createGeminiAppOpenCodeV2Plugin(deps = {}) {
         if (typeof ctx?.model?.transform === 'function') {
           const modelReg = await ctx.model.transform((editor) => {
             appliedModelTier = activeTier;
-            if (activeTier !== 'free') return;
             for (const model of editor.list(PROVIDER_ID)) {
-              if (model.id !== 'gemini-auto') {
+              if ((activeTier === 'free' && model.id !== 'gemini-auto') || namedModelUnavailable(model.id, activeTier)) {
                 editor.update(model.providerID, model.id, (draft) => {
                   draft.enabled = false;
                 });

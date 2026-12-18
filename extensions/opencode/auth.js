@@ -1,9 +1,11 @@
+import crypto from 'node:crypto';
 import {
   startLoopbackLogin as defaultStartLoopbackLogin,
   refreshNativeCredential as defaultRefreshNativeCredential,
 } from '../../native-wire/oauth-loopback.mjs';
 import { acceptGoogleMainTerms as defaultAcceptGoogleMainTerms } from '../../src/gateway/terms.mjs';
 import { fetchGoogleSubscription as defaultFetchGoogleSubscription } from '../../src/gateway/subscription-transport.mjs';
+import { createImageBlobCache } from '../../src/gateway/image-upload.mjs';
 import { fetchGoogleUsageInfo as fetchQuotaWindows } from '../../src/gateway/quota-transport.mjs';
 import { decodeUsageInfo } from '../../src/gateway/quota.mjs';
 import { decodeSubscription as defaultDecodeSubscription } from '../../src/gateway/subscription.mjs';
@@ -12,10 +14,13 @@ import { DEFAULT_OAUTH_PROFILE } from '../../src/gateway/oauth-client-defaults.m
 import { resolveOAuthConfig } from '../pi/auth.js';
 import { PROVIDER_ID, VIRTUAL_BASE_URL } from './models.js';
 import { createOpenCodeFetch } from './fetch.js';
+import { temporaryTurns } from './temporary-turns.mjs';
 
-function computeExpiresAtMs(expiresInSeconds) {
+const MAX_ACCOUNT_STATES = 16;
+
+function computeExpiresAtMs(expiresInSeconds, now = Date.now) {
   const ttlSeconds = Number.isFinite(expiresInSeconds) && expiresInSeconds > 0 ? expiresInSeconds : 3600;
-  return Date.now() + Math.max(60, ttlSeconds - 300) * 1000;
+  return now() + Math.max(60, ttlSeconds - 300) * 1000;
 }
 
 export function createOpenCodeAuthHook({
@@ -40,6 +45,60 @@ export function createOpenCodeAuthHook({
   const subscriptionFetch = fetchGoogleSubscription || fetchGoogleUsageInfo || defaultFetchGoogleSubscription;
   // Advisory display-only tier for provider.models(); each loader maintains its own isolated { identity, tier }.
   let displayTierState = { identity: null, tier: 'unknown' };
+  const accountStates = new Map();
+  let nextAccountEpoch = 0;
+
+  function refreshDigest(refresh) {
+    return crypto.createHash('sha256').update(String(refresh)).digest('hex').slice(0, 24);
+  }
+
+  function getOrCreateAccountState(refresh) {
+    const key = refreshDigest(refresh);
+    const existing = accountStates.get(key);
+    if (existing) {
+      accountStates.delete(key);
+      accountStates.set(key, existing);
+      return existing;
+    }
+    while (accountStates.size >= MAX_ACCOUNT_STATES) {
+      const [oldestKey, oldestState] = accountStates.entries().next().value;
+      oldestState.blobCache.clear();
+      accountStates.delete(oldestKey);
+    }
+    const state = {
+      key,
+      accountEpoch: ++nextAccountEpoch,
+      accountScope: crypto.randomBytes(12).toString('hex'),
+      blobCache: createImageBlobCache(),
+      sessions: temporaryTurns(),
+      tierState: displayTierState.identity === refresh && displayTierState.tier !== 'unknown'
+        ? { identity: refresh, tier: displayTierState.tier }
+        : { identity: null, tier: 'unknown' },
+    };
+    accountStates.set(key, state);
+    return state;
+  }
+
+  function migrateAccountState(oldRefresh, newRefresh) {
+    const oldKey = refreshDigest(oldRefresh);
+    const newKey = refreshDigest(newRefresh);
+    const existing = accountStates.get(oldKey);
+    if (!existing) return getOrCreateAccountState(newRefresh);
+    accountStates.delete(oldKey);
+    existing.key = newKey;
+    accountStates.set(newKey, existing);
+    return existing;
+  }
+
+  function evictAccountState(refresh) {
+    if (typeof refresh !== 'string' || !refresh) return;
+    const key = refreshDigest(refresh);
+    const existing = accountStates.get(key);
+    if (existing) {
+      existing.blobCache.clear();
+      accountStates.delete(key);
+    }
+  }
 
   async function detectSubscriptionTier(accessToken, { signal } = {}) {
     try {
@@ -74,12 +133,13 @@ export function createOpenCodeAuthHook({
       detectAccountId(scoped.accessToken),
     ]);
     const refresh = scoped.refreshToken || tokens.refreshToken;
+    evictAccountState(refresh);
     displayTierState = { identity: refresh, tier };
     return {
       type: 'success',
       refresh,
       access: scoped.accessToken,
-      expires: computeExpiresAtMs(scoped.expiresInSeconds ?? tokens.expiresInSeconds),
+      expires: computeExpiresAtMs(scoped.expiresInSeconds ?? tokens.expiresInSeconds, now),
       ...(accountId ? { accountId } : {}),
     };
   }
@@ -143,15 +203,17 @@ export function createOpenCodeAuthHook({
   }
 
   function accountTokenResolver(getAuth, initial, readAllowance) {
-    // Track in-memory credential, tier, and accountEpoch strictly per-loader so concurrent loaders
-    // or account switches/logouts never cross-contaminate tiers, reuse stale tokens, or write back old accounts.
+    // Retain per-account temporaryTurns, blobCache, and stable epoch across routine OAuth token
+    // refreshes (which rebuild loader in Magpie) while isolating switches and evicting on logout.
+    let activeState = getOrCreateAccountState(initial.refresh);
     let liveCred = {
       refresh: initial.refresh,
       access: initial.access || '',
       expires: Number.isFinite(initial.expires) ? initial.expires : 0,
     };
-    let tierState = { identity: null, tier: 'unknown' };
-    let accountEpoch = 0;
+    let tierState = activeState.tierState.identity === initial.refresh && activeState.tierState.tier !== 'unknown'
+      ? { ...activeState.tierState }
+      : { identity: null, tier: 'unknown' };
     let inflightRefresh = null;
     let inflightRefreshIdentity = null;
     let inflightTierProbe = null;
@@ -160,9 +222,10 @@ export function createOpenCodeAuthHook({
     const verifyIdentityMatches = async (expectedRefresh) => {
       const current = await getAuth();
       if (!current || current.type !== 'oauth' || typeof current.refresh !== 'string' || !current.refresh) {
+        evictAccountState(liveCred?.refresh ?? expectedRefresh);
         liveCred = null;
+        activeState = null;
         tierState = { identity: null, tier: 'unknown' };
-        accountEpoch++;
         throw Object.assign(new Error('Google Gemini OAuth session is signed out. Run /connect to sign in again.'), {
           code: 'OAUTH_LOGGED_OUT',
           status: 401,
@@ -177,7 +240,7 @@ export function createOpenCodeAuthHook({
       return current;
     };
 
-    const resolveTierForIdentity = async (accessToken, identity, { signal } = {}) => {
+    const resolveTierForIdentity = async (accessToken, identity, state, { signal } = {}) => {
       if (tierState.identity === identity) return tierState.tier;
       if (inflightTierProbe && inflightTierProbeIdentity === identity) {
         return inflightTierProbe;
@@ -186,6 +249,9 @@ export function createOpenCodeAuthHook({
         const tier = await detectSubscriptionTier(accessToken, { signal });
         await verifyIdentityMatches(identity);
         tierState = { identity, tier };
+        if (state && tier !== 'unknown') {
+          state.tierState = { identity, tier };
+        }
         displayTierState = { identity, tier };
         return tier;
       })();
@@ -204,24 +270,27 @@ export function createOpenCodeAuthHook({
     const resolveAccessToken = async ({ signal, forceRefresh = false } = {}) => {
       const latest = await getAuth();
       if (!latest || latest.type !== 'oauth' || typeof latest.refresh !== 'string' || !latest.refresh) {
+        evictAccountState(liveCred?.refresh);
         liveCred = null;
+        activeState = null;
         tierState = { identity: null, tier: 'unknown' };
-        accountEpoch++;
         throw Object.assign(new Error('Google Gemini OAuth session is signed out. Run /connect to sign in again.'), {
           code: 'OAUTH_LOGGED_OUT',
           status: 401,
         });
       }
 
-      // Account switch detected: replace in-memory state immediately and bump accountEpoch.
+      // Account switch or rotated refresh token: bind to matching or newly isolated account state.
       if (!liveCred || latest.refresh !== liveCred.refresh) {
+        activeState = getOrCreateAccountState(latest.refresh);
         liveCred = {
           refresh: latest.refresh,
           access: latest.access || '',
           expires: Number.isFinite(latest.expires) ? latest.expires : 0,
         };
-        tierState = { identity: null, tier: 'unknown' };
-        accountEpoch++;
+        tierState = activeState.tierState.identity === latest.refresh && activeState.tierState.tier !== 'unknown'
+          ? { ...activeState.tierState }
+          : { identity: null, tier: 'unknown' };
       } else if (latest.access && Number.isFinite(latest.expires) && latest.expires > liveCred.expires) {
         liveCred = {
           refresh: latest.refresh,
@@ -230,20 +299,27 @@ export function createOpenCodeAuthHook({
         };
       }
 
-      const activeEpoch = accountEpoch;
+      const stateForTurn = activeState;
       if (!forceRefresh && liveCred.access && liveCred.expires > now() + 60_000) {
         const currentIdentity = liveCred.refresh;
         const currentAccess = liveCred.access;
         if (readAllowance) {
           const [subscriptionTier, allowance] = await Promise.all([
-            resolveTierForIdentity(currentAccess, currentIdentity, { signal }),
+            resolveTierForIdentity(currentAccess, currentIdentity, stateForTurn, { signal }),
             readAllowance(currentAccess),
           ]);
           await verifyIdentityMatches(currentIdentity);
           return { subscriptionTier, allowance };
         }
-        const subscriptionTier = await resolveTierForIdentity(currentAccess, currentIdentity, { signal });
-        return { accessToken: currentAccess, subscriptionTier, accountEpoch: activeEpoch };
+        const subscriptionTier = await resolveTierForIdentity(currentAccess, currentIdentity, stateForTurn, { signal });
+        return {
+          accessToken: currentAccess,
+          subscriptionTier,
+          accountEpoch: stateForTurn.accountEpoch,
+          accountScope: stateForTurn.accountScope,
+          blobCache: stateForTurn.blobCache,
+          sessions: stateForTurn.sessions,
+        };
       }
 
       const startRefreshIdentity = liveCred.refresh;
@@ -271,10 +347,15 @@ export function createOpenCodeAuthHook({
         const nextCred = {
           refresh: refreshed.refreshToken || startRefreshIdentity,
           access: refreshed.accessToken,
-          expires: computeExpiresAtMs(refreshed.expiresInSeconds),
+          expires: computeExpiresAtMs(refreshed.expiresInSeconds, now),
         };
+        const migratedState = migrateAccountState(startRefreshIdentity, nextCred.refresh);
+        activeState = migratedState;
         liveCred = nextCred;
         tierState = { identity: nextCred.refresh, tier };
+        if (tier !== 'unknown') {
+          migratedState.tierState = { identity: nextCred.refresh, tier };
+        }
         displayTierState = { identity: nextCred.refresh, tier };
         try {
           await client?.auth?.set?.({
@@ -295,7 +376,14 @@ export function createOpenCodeAuthHook({
           await verifyIdentityMatches(nextCred.refresh);
           return { subscriptionTier: tier, allowance: outcome.value };
         }
-        return { accessToken: nextCred.access, subscriptionTier: tier, accountEpoch: activeEpoch };
+        return {
+          accessToken: nextCred.access,
+          subscriptionTier: tier,
+          accountEpoch: migratedState.accountEpoch,
+          accountScope: migratedState.accountScope,
+          blobCache: migratedState.blobCache,
+          sessions: migratedState.sessions,
+        };
       })();
 
       inflightRefresh = refreshPromise;
@@ -316,12 +404,15 @@ export function createOpenCodeAuthHook({
   async function loader(getAuth) {
     const initial = await getAuth();
     if (!initial || initial.type !== 'oauth' || !initial.refresh) return {};
+    const state = getOrCreateAccountState(initial.refresh);
     return {
       apiKey: 'gemini-app-oauth',
       baseURL: VIRTUAL_BASE_URL,
       fetch: createOpenCodeFetch({
         useContextReferences,
         resolveAccessToken: accountTokenResolver(getAuth, initial),
+        blobCache: state.blobCache,
+        sessions: state.sessions,
         ...(openTurn ? { openTurn } : {}),
         ...(uploadImages ? { uploadImages } : {}),
       }),

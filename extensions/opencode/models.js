@@ -3,6 +3,9 @@ import { MODEL_SPECS, canonicalModel } from '../../src/openai-contract.mjs';
 export const PROVIDER_ID = 'gemini-app';
 export const PROVIDER_NAME = 'Gemini App (Direct HTTP/2)';
 export const VIRTUAL_BASE_URL = 'https://gemini-app.local/v1';
+// Unknown tiers are verified by the native service; direct model choices never fall back to Auto.
+export const namedModelUnavailable = (model, tier) =>
+  (model === 'gemini-carbon' || model === 'gemini-neon') && (tier === 'free' || tier === 'plus');
 
 export const OPENCODE_MODELS = Object.freeze(
   Object.fromEntries(
@@ -110,5 +113,5 @@ export function filterOpenCodeModels(models, subscriptionTier) {
     const auto = models['gemini-auto'];
     return auto ? { 'gemini-auto': auto } : {};
   }
-  return { ...models };
+  return Object.fromEntries(Object.entries(models).filter(([model]) => !namedModelUnavailable(model, subscriptionTier)));
 }

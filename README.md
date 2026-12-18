@@ -4,7 +4,7 @@
 
 > **来源与独立声明**
 >
-> 本仓库是基于 [`ShawTim/gemini-app2api`](https://github.com/ShawTim/gemini-app2api)（`opencode-gemini-app 0.1.7`，MIT 协议）的个人开源社区定制版，当前版本为 `0.1.7-magpie.8`。本项目独立维护，与 Google LLC 及上游作者均无隶属、合作或背书关系。使用前请先阅读 [DISCLAIMER.md](DISCLAIMER.md) 与 [LICENSE](LICENSE)。
+> 本仓库是基于 [`ShawTim/gemini-app2api`](https://github.com/ShawTim/gemini-app2api)（`opencode-gemini-app 0.1.7`，MIT 协议）的个人开源社区定制版，当前版本为 `0.1.7-magpie.17`。感谢 `@ShawTim` 及上游社区贡献者的协议研究与排查工作。本项目独立维护，与 Google LLC 及上游作者均无隶属、合作或背书关系。使用前请先阅读 [DISCLAIMER.md](DISCLAIMER.md) 与 [LICENSE](LICENSE)。
 
 ## 目录
 
@@ -29,8 +29,8 @@
 
 | 使用场景 | 核心能力 | 专属能力与差异说明 |
 | --- | --- | --- |
-| **Magpie + Codex** | 全部基础能力（OAuth 多账号、额度卡片、默认并发 8、工具调用与重放修复、图片上传、长输出保护） | 额外启用 **Codex → Neon 本地增量续接**、可选的**大上下文原文引用**附件复用，以及「用量 → Gemini App · 本地上下文复用」面板 |
-| **Magpie + 其他 Agent**（Claude Code、Pi、OpenAI 兼容客户端等） | 全部基础能力（OAuth 多账号、额度卡片、默认并发 8、工具调用、图片上传、长输出保护） | 按完整上下文无状态发送，仅在本地 Codex 指向 `gemini-neon` 且未经过远程中转时触发本地增量续接和原文附件复用 |
+| **Magpie + Codex** | 全部基础能力（OAuth 多账号、额度卡片、默认并发 8、手动模型防降级校验、工具调用与重放修复、图片上传、长输出保护） | 额外启用 **Codex → Neon / Carbon 本地增量续接**（OAuth 刷新跨轮次保留）、可选的**大上下文原文引用**附件复用（HTTP/2 连接池加速），以及「用量 → Gemini App · 本地上下文复用」面板 |
+| **Magpie + 其他 Agent**（Claude Code、Pi、OpenAI 兼容客户端等） | 全部基础能力（OAuth 多账号、额度卡片、默认并发 8、手动模型防降级校验、工具调用、图片上传、长输出保护） | 按完整上下文无状态发送，仅在本地 Codex 指向 `gemini-neon` 或 `gemini-carbon` 且未经过远程中转时触发本地增量续接和原文附件复用 |
 | **OpenCode V2（`>= 2.0.0`）与 V1（`1.x`）** | 保留 `./server`（V2）与 `.`（V1）双入口，直接注册 `gemini-app` 供应商与模型 | Magpie 的插件选项 UI 开关、额度窗口卡片与 `.usage-panel/` 面板仅在 Magpie 宿主生效 |
 
 ### 标准版 Magpie 与定制版 Magpie 的显示差异
@@ -60,7 +60,7 @@ magpie plugin rm opencode-gemini-app
 magpie plugin add github:chenzhiwei199/magpie-gemini-app
 
 # 如需锁定到指定发布标签
-magpie plugin add github:chenzhiwei199/magpie-gemini-app#v0.1.7-magpie.8
+magpie plugin add github:chenzhiwei199/magpie-gemini-app#v0.1.7-magpie.17
 ```
 
 后续升级直接执行以下命令。
@@ -71,14 +71,14 @@ magpie plugin update
 
 ### 方式二 下载 GitHub Release 离线包安装
 
-1. 在本仓库 [Releases](https://github.com/chenzhiwei199/magpie-gemini-app/releases) 页面下载 `magpie-gemini-app-0.1.7-magpie.8.tgz` 与对应的 `.sha256` 文件并核对校验和。
+1. 在本仓库 [Releases](https://github.com/chenzhiwei199/magpie-gemini-app/releases) 页面下载 `magpie-gemini-app-0.1.7-magpie.17.tgz` 与对应的 `.sha256` 文件并核对校验和。
 2. 将压缩包去掉顶层 `package/` 目录后解压到一个**固定目录**（例如 `~/.local/share/magpie-plugins/magpie-gemini-app`），确保目录名保持为 `magpie-gemini-app`。
 3. 将该固定目录作为本地插件添加到 Magpie（界面「插件 → 添加」或命令行）。
 
 ```sh
-shasum -a 256 -c magpie-gemini-app-0.1.7-magpie.8.tgz.sha256
+shasum -a 256 -c magpie-gemini-app-0.1.7-magpie.17.tgz.sha256
 mkdir -p "$HOME/.local/share/magpie-plugins/magpie-gemini-app"
-tar -xzf magpie-gemini-app-0.1.7-magpie.8.tgz --strip-components=1 -C "$HOME/.local/share/magpie-plugins/magpie-gemini-app"
+tar -xzf magpie-gemini-app-0.1.7-magpie.17.tgz --strip-components=1 -C "$HOME/.local/share/magpie-plugins/magpie-gemini-app"
 magpie plugin add "$HOME/.local/share/magpie-plugins/magpie-gemini-app"
 ```
 
@@ -113,10 +113,13 @@ magpie plugin login gemini-app
 
 | 模型 ID | 上下文窗口 | 最大输出声明 | 说明 |
 | --- | ---: | ---: | --- |
-| `gemini-app/gemini-neon` | `512,000` | `16,384` | Gemini 4 Neon（`PRO` 模式，支持推理、工具调用、图片输入） |
-| `gemini-app/gemini-hydrogen` | `512,000` | `16,384` | Gemini 4 Hydrogen（`FAST` 模式，响应更快、额度消耗更低） |
+| `gemini-app/gemini-neon` | `512,000` | `16,384` | Gemini 4 Neon（`PRO` 模式 `3`，支持深度推理、工具调用、图片输入，需 AI Pro / AI Ultra 订阅） |
+| `gemini-app/gemini-carbon` | `256,000` | `16,384` | Gemini 4 Carbon（`ULTRA` 模式 `8`，支持深度推理、工具调用、图片输入，需具备权限的 AI Pro / AI Ultra 订阅） |
+| `gemini-app/gemini-hydrogen` | `512,000` | `16,384` | Gemini 4 Hydrogen（`FAST` 模式 `1`，响应更快、额度消耗更低） |
 | `gemini-app/gemini-flash-lite` | `128,000` | `8,192` | 轻量级模型，适合简单快速任务 |
 | `gemini-app/gemini-auto` | `128,000` | `8,192` | 动态路由模型（Free 订阅账号会自动切换到该模型） |
+
+在默认开启的临时会话（`temporaryChat: true`）下，手动指定 `gemini-hydrogen`、`gemini-neon` 或 `gemini-carbon` 时会自动写入原生协议 `ClientGenerateRequest.field 26 = 41`，避免上游静默回退到 `Auto`（`mode 6`）；同时严格核验响应帧 `field 30` 与 `field 52` 的模型归属标签（兼容 `4 Neon` / `Neon High`、`4 Carbon` / `Carbon High`、`Hydrogen` / `Helium High`），一旦检测到静默降级或模型身份不符即直接以不可重试的 HTTP `412 MODEL_DOWNGRADE_REJECTED`（`x-should-retry: false`）拒绝返回。
 
 ## 发往 Google 的数据与隐私开关
 
@@ -135,7 +138,7 @@ magpie plugin login gemini-app
 
 | 选项 Key | 默认值 | 生效行为与风险提示 |
 | --- | --- | --- |
-| `context-references` | `false` | **大上下文原文引用**。仅在本机 Codex 调用 `gemini-neon` 且请求体积达到 48 KB 时触发。开启后会将系统指令、工具定义和较长的历史片段切分为 `text/plain` 文本附件，上传到当前对话使用的 Google 账号文件服务，并在后续轮次按内容哈希复用引用。Google 文件服务的留存周期与普通临时对话存在差异，禁止向外上传附件的项目请保持关闭。 |
+| `context-references` | `false` | **大上下文原文引用**。仅在本机 Codex 调用 `gemini-neon` 或 `gemini-carbon` 且请求体积达到 48 KiB 时触发。开启后会将系统指令、工具定义和已完成历史按 56 KiB 完整消息边界切分为 `text/plain` 文本附件，通过 HTTP/2 长连接池上传到当前对话使用的 Google 账号文件服务，并在后续轮次（含 OAuth token 自动刷新后）按内容哈希跨轮次复用引用。Google 文件服务的留存周期与普通临时对话存在差异，禁止向外上传附件的项目请保持关闭。 |
 | `terms-on-login` | `false` | **新账号登录时提交 Gemini 主服务条款**。仅在你主动点击登录并完成 Google OAuth 授权的那一次生效，授权页面会明确提示并给出 [Google 服务条款](https://policies.google.com/terms) 链接。安装插件、后台运行、刷新额度或请求报错时绝不会自动提交条款。 |
 
 #### 已登录账号提示条款未接受的处理方式
@@ -157,18 +160,19 @@ magpie plugin login gemini-app
 - `8` 是本插件验证过的默认并发值，尚未探测 Google 侧的硬上限，也无法保证超长上下文或多工具会话持续满载不限流。
 - 如果从旧版本升级后界面上账号并发仍显示 `2`，请检查 Magpie 供应商或单个账号卡片中是否曾手动配置过上限。本插件遵守已有用户设置，不会强行覆盖。
 
-### 2. 长输出与超时保护
+### 2. 长输出、跨刷新续接与超时保护
 
 - 单次生成默认**进度空闲超时为 5 分钟**（`300,000 ms`），**单轮总时长上限为 10 分钟**（`600,000 ms`）。只要上游持续返回已验证的新增文本或思考进度，空闲计时器会自动顺延直到总上限。
 - 上游连续返回内容完全相同的快照不会刷新进度计时器，防止死等卡死。
 - 在收到首个已验证的模型输出之前，流式响应不会提前返回 HTTP 200，从而保证鉴权失败、429 额度不足等前置错误能原样返回真实 HTTP 状态码。
 - 工具调用参数在完整闭合并通过校验前绝不会提前下发给客户端，避免半截参数误触发执行。如果模型整轮只生成超长工具参数而未输出普通解释文字，Codex 界面在工具参数闭合前可能暂时没有可见文字，此时后端正在通过 SSE keepalive 保持连接等待闭合。
-- 已识别 Gemini 4 Neon 的实时思考步骤帧并去重跟踪进展，验证模型与归因后即提前开启 SSE keepalive 并刷新进度超时，避免长达数分钟的深度思考在首字前被 5 分钟超时掐断。
+- 已识别 Gemini 4 Neon / Carbon 的实时思考步骤帧并去重跟踪进展，验证模型与归因后即提前开启 SSE keepalive 并刷新进度超时；工具块闭合后的尾部思考帧同样会顺延 `post_tool` 空闲截止时间（受 `maxPostToolThoughtHoldMs` 上限约束），避免长思考或工具后思考被误判超时。
+- OAuth access token 自动刷新或轮换以及 Magpie loader 重建时，会按账号 refresh-token 摘要跨轮次保留 `temporaryTurns` 本地续接句柄与 `blobCache` 已上传附件缓存，同时在账号切换或登出时严格隔离淘汰；`push.clients6.google.com` 上传通道复用健康 HTTP/2 连接池并在收到 `GOAWAY` 时自动摘除。
 - HTTP/2 keepalive PING 采用入站静默触发机制（默认静默满 45 秒探测一次，单连接无出站数据 PING 上限 16 次），流式思考期间发出 0 次 PING，规避 Google 上游在半关闭 gRPC 连接发送第 23 次 PING 后下发 `GOAWAY(11, too_many_pings)` 强制断连，同时保留静默死连接探测与 `GOAWAY` 状态码诊断透传。
-- 全请求共享总截止时间预算，长耗时尝试（默认达到 180 秒）遇传输断连直接快速失败并输出具体错误码与上游帧数，避免多轮长超时叠加。
+- 全请求共享总截止时间预算，长耗时尝试（默认达到 45 秒）遇传输断连直接快速失败并输出具体错误码与上游帧数，避免多轮长超时叠加。
 - 模型输出大型 Markdown 或脚本工具调用时，自动兼容工具 JSON 内的非标准单反斜杠字面转义，并暂存短前置说明（默认 8 KB 内）以便在 `INVALID_TOOL_JSON`、`TRUNCATED_TOOL_CALL` 或截断前置语空闲停滞时同流自动恢复。
 - `response_format` 结构化输出请求（如会话标题摘要）支持无状态复用单文本压缩与只读原文附件，在无工具且未显式指定推理强度时默认使用轻量思考等级，并自动剥离上游偶发回显的内部检索引用说明模板。
-- 遇到 429 额度/限流错误或上游断连仍会正常报错，并返回可读的传输、gRPC 或工具协议诊断信息。
+- 遇到模型静默降级（HTTP `412 MODEL_DOWNGRADE_REJECTED`）、429 额度/限流错误或上游断连仍会正常报错，并返回可读的模型证据、传输、gRPC 或工具协议诊断信息。
 
 ### 3. Token 估算、缓存命中率与额度消耗
 
@@ -195,7 +199,7 @@ export GEMINI_OAUTH_CLIENT_SECRET="your-client-secret"
 
 ## 本地测试与打包
 
-仓库自带 14 组回归测试（65 项用例），覆盖本地续接、重叠并发隔离、原文附件复用、单线程授权作用域、gRPC 压缩、额度并发刷新、工具拒调重放、登录条款开关、复用面板解析、长输出进度超时保护、工具 JSON 恢复、Neon 思考帧保活、请求截止时间与结构化输出加速，以及 HTTP/2 静默 PING 与 `GOAWAY` 诊断。所有测试均为离线合成用例，不消耗真实 Google 额度。
+仓库自带 20 组回归测试（88 项用例），覆盖 Gemini 4 Carbon（`mode 8`）契约与订阅分层、手动模型临时会话 `field 26 = 41`、上游 `Neon High` / `Carbon High` / `Helium High` 及 `field 52` 防降级归属校验、降级回执与本地可选探针、跨 OAuth 刷新的本地续接与附件缓存保留、HTTP/2 上传连接池、`post_tool` 工具后思考帧保护、重叠并发隔离、原文附件分片复用、单线程授权作用域、gRPC 压缩、额度并发刷新、工具拒调重放、登录条款开关、复用面板解析、长输出进度超时保护、工具 JSON 恢复、请求截止时间与结构化输出加速，以及 HTTP/2 静默 PING 与 `GOAWAY` 诊断。所有测试均为离线合成用例，不消耗真实 Google 额度。
 
 ```sh
 # Node.js >= 22 运行全部单元测试
@@ -214,8 +218,9 @@ npm pack --ignore-scripts
 
 - **Install in Magpie** by running `magpie plugin add github:chenzhiwei199/magpie-gemini-app` (remove any existing `opencode-gemini-app` plugin first so only one `gemini-app` provider is active).
 - **Upgrade** with `magpie plugin update`.
+- **Supported models** include `gemini-neon` (`512K` context, mode `3`), `gemini-carbon` (`256K` context, mode `8`), `gemini-hydrogen` (`512K` context, mode `1`), `gemini-flash-lite` (`128K` context, mode `6`), and `gemini-auto`. Temporary-chat manual selections send `ClientGenerateRequest.field 26 = 41` (modes `1`/`3`/`8`) and enforce `field 30` + `field 52` attribution checks (`4 Neon` / `Neon High`, `4 Carbon` / `Carbon High`, `Hydrogen` / `Helium High`), rejecting silent downgrades with non-retryable HTTP `412 MODEL_DOWNGRADE_REJECTED`.
 - **Defaults** set `magpie.maxConcurrency` to `8` (single-account Neon short-request waves passed 3, 4, 6, and 8 concurrent calls, and existing user caps stay preserved on upgrade) while both privacy options (`context-references` and `terms-on-login`) default to `false`.
-- **Long-output, thinking keepalive, and HTTP/2 resilience** keep a 5-minute progress idle deadline refreshed by verified text or deduplicated Gemini 4 Neon thinking progress up to a 10-minute shared request ceiling. HTTP/2 keepalive PINGs run only after 45s of inbound silence (capped at 16 per connection) to prevent Google GFE `GOAWAY(11, too_many_pings)` disconnects at 345s. Tool-call JSON parsing tolerates non-JSON literal backslash escapes and holds short pre-tool commentary so invalid or truncated tool calls auto-recover cleanly in-stream, while stateless `response_format` turns reuse compression and immutable context references.
+- **Continuation, upload pooling, and long-turn resilience** preserve `temporaryTurns` and `blobCache` across OAuth token refreshes (keyed by refresh-token digest) for local Codex `gemini-neon` and `gemini-carbon` sessions, pool HTTP/2 attachment uploads (`56 KiB` completed history chunks above `48 KiB`), keep a 5-minute progress idle deadline (including `post_tool` thinking progress) up to a 10-minute shared request ceiling, and send HTTP/2 PINGs only after 45s of inbound silence (capped at 16 per connection) to avoid Google GFE `GOAWAY(11, too_many_pings)` disconnects.
 - **Usage and cache reporting** return logical context estimates (`estimated: true`) with `magpie_cache_unknown: true` because Google omits KV cache hit rates and per-request quota deltas. Optional `magpie_wire_input` telemetry records measured request and newly uploaded text attachment bytes.
 - **Change history** lives in [CHANGELOG.md](CHANGELOG.md).
 - **Disclaimer and license** affirm that this project is unaffiliated with Google LLC or the upstream author. See [DISCLAIMER.md](DISCLAIMER.md) and [LICENSE](LICENSE).

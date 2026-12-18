@@ -6,6 +6,7 @@ import { TextDecoder } from 'node:util';
 
 export const NATIVE_VERSION = '1.135.1.1291';
 export const GATEWAY_USER_AGENT = 'gemini-app2api/1.0';
+export const FEATURE_MODE_JANUS_REMY = 41;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 function text(value) {
   if (typeof value !== 'string') throw new TypeError('Expected string');
@@ -77,8 +78,9 @@ function imageAttachments(images) {
  * Model IDs and mode numbers are passed explicitly by caller policy.
  * Built-in tools, overage credits and smart model selection default off.
  */
-export function buildClientGenerate({ userText, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false } = {}) {
+export function buildClientGenerate({ userText, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false, featureMode } = {}) {
   if (typeof smartModelSelection !== 'boolean') throw new TypeError('Invalid smart model selection');
+  if (featureMode !== undefined && (!Number.isSafeInteger(featureMode) || featureMode < 0 || featureMode > 255)) throw new TypeError('Invalid feature mode');
   const fields = [message(1, Buffer.concat([string(1, userText), ...imageAttachments(images)]))];
   if (modelId !== undefined) fields.push(message(3, string(2, modelId)));
   if (identifiers !== undefined) {
@@ -91,6 +93,7 @@ export function buildClientGenerate({ userText, images = [], systemText, modelId
   fields.push(varintField(5, 1));
   if (clientMetadata !== undefined) fields.push(message(13, buildRequestMetadata(clientMetadata)));
   fields.push(varintField(15, 1));
+  if (featureMode !== undefined) fields.push(varintField(26, featureMode));
   if (systemText !== undefined) fields.push(message(29, string(4, systemText)));
   // Temporary chat keeps the turn out of the account's saved conversation history.
   if (temporaryChat) fields.push(varintField(31, 1));
@@ -116,11 +119,12 @@ export function decodeClientGenerateResponse(bytes) {
     models, conversationId: stringValue(responseIds, 1), requestId: stringValue(responseIds, 2),
     completed: scalar(fields, 9) === 1,
     fallback: scalar(fields, 11), attribution: stringValue(fields, 30),
+    modelDisplayName: stringValue(fields, 52),
     downgradeReason: scalar(fields, 31), resolvedModeCategory: scalar(fields, 41),
     thinkingLevel: scalar(fields, 42), modeVariantId: stringValue(fields, 39),
     routingVariantId: stringValue(fields, 40),
     hasToolOperations: fields.some(value => value.number === 7),
-    unknownFieldNumbers: fields.filter(value => ![1, 2, 7, 9, 11, 30, 31, 39, 40, 41, 42].includes(value.number)).map(value => value.number)
+    unknownFieldNumbers: fields.filter(value => ![1, 2, 7, 9, 11, 30, 31, 39, 40, 41, 42, 52].includes(value.number)).map(value => value.number)
   };
 }
 

@@ -1,7 +1,7 @@
 {
   "name": "magpie-gemini-app",
-  "version": "0.1.7-magpie.8",
-  "description": "Community fork of opencode-gemini-app (0.1.7) enhanced for Magpie and OpenCode: zero-dependency native Google Gemini HTTP/2 provider plugin with OAuth login, quota windows, 8x default concurrency, local Codex continuation, and long-output timeout protection.",
+  "version": "0.1.7-magpie.17",
+  "description": "Community fork of opencode-gemini-app (0.1.7) enhanced for Magpie and OpenCode: zero-dependency native Google Gemini HTTP/2 provider plugin (Neon, Carbon, Hydrogen, Flash Lite, Auto) with OAuth login, quota windows, 8x default concurrency, local Codex continuation, and long-output timeout protection.",
   "type": "module",
   "main": "./extensions/opencode/index.js",
   "scripts": {
@@ -32,6 +32,7 @@
     "opencode-plugin",
     "gemini",
     "gemini-neon",
+    "gemini-carbon",
     "gemini-hydrogen",
     "oauth",
     "http2"
@@ -46,6 +47,7 @@
     "README.md",
     "extensions/opencode/auth.js",
     "extensions/opencode/fetch.js",
+    "extensions/opencode/named-witness.mjs",
     "extensions/opencode/reuse-panel.mjs",
     ".usage-panel/index.html",
     ".usage-panel/refresh.js",

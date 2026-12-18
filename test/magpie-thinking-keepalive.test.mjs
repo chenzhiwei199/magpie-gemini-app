@@ -206,6 +206,78 @@ test('identical repeated field 6 thinking frames do not renew progressTimeoutMs'
   assert.doesNotMatch(text, /too late/);
 });
 
+test('verified identity alone opens the stream without releasing text or draft tools', async () => {
+  let release;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const fetch = createOpenCodeFetch({
+    resolveAccessToken: async () => ({ accessToken:'fixture', accountEpoch:1, subscriptionTier:'ultra' }),
+    openTurn: () => ({
+      cancel() {},
+      events: (async function* () {
+        yield neonVerifyFrame(false);
+        await blocked;
+        yield neonTextFrame('```tool_call\n{"name":"exec_command","arguments":{"cmd":"echo ok"}}\n```', true);
+        yield end;
+      })(),
+    }),
+    timeoutMs: 1200,
+    keepaliveMs: 0,
+  });
+  const pending = fetch(VIRTUAL_BASE_URL + '/chat/completions', {
+    method:'POST', body:JSON.stringify(payload),
+  });
+  let timer;
+  try {
+    const response = await Promise.race([
+      pending,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(Error('identity did not open stream')), 200); }),
+    ]);
+    assert.equal(response.status, 200);
+    const reader = response.body.getReader();
+    const first = new TextDecoder().decode((await reader.read()).value);
+    assert.match(first, /"role":"assistant"/);
+    assert.doesNotMatch(first, /tool_calls|echo ok|"finish_reason":"stop"|\[DONE\]/);
+    release();
+    let rest = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      rest += new TextDecoder().decode(value);
+    }
+    assert.match(rest, /echo ok/);
+    assert.match(rest, /"finish_reason":"tool_calls"/);
+    assert.match(rest, /\[DONE\]/);
+  } finally { clearTimeout(timer); release(); }
+});
+
+test('identity-only heartbeats do not renew the generation deadline or fabricate completion', async () => {
+  const fetch = createOpenCodeFetch({
+    resolveAccessToken: async () => ({ accessToken:'fixture', accountEpoch:1, subscriptionTier:'ultra' }),
+    openTurn: () => ({
+      cancel() {},
+      events: (async function* () {
+        for (let i = 0; i < 10; i++) {
+          yield neonVerifyFrame(false);
+          await wait(25);
+        }
+        yield neonTextFrame('too late', true);
+        yield end;
+      })(),
+    }),
+    timeoutMs: 1000,
+    progressTimeoutMs: 90,
+    keepaliveMs: 0,
+    automaticRecoveryKind: () => null,
+  });
+  const response = await fetch(VIRTUAL_BASE_URL + '/chat/completions', {
+    method:'POST', body:JSON.stringify(payload),
+  });
+  assert.equal(response.status, 200);
+  const raw = await response.text();
+  assert.match(raw, /NATIVE_TURN_TIMEOUT/);
+  assert.doesNotMatch(raw, /too late|"finish_reason":"stop"/);
+});
+
 test('pre-verification field 6 followed by quota downgrade or refusal keeps genuine HTTP 429/422 JSON', async () => {
   const quotaFetch = createOpenCodeFetch({
     resolveAccessToken: async () => 'fixture',

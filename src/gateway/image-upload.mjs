@@ -1,16 +1,84 @@
 import crypto from 'node:crypto';
 import { protocolError } from '../tool-protocol.mjs';
 import { MAX_IMAGES, MAX_IMAGE_BYTES, MAX_TOTAL_IMAGE_BYTES } from '../image-input.mjs';
-import { connectHttp2 } from './outbound-proxy.mjs';
+import { connectHttp2, resolveOutboundProxy } from './outbound-proxy.mjs';
 import { GATEWAY_USER_AGENT } from '../../native-wire/robin-current.mjs';
 
 const ORIGIN = 'https://push.clients6.google.com';
 export const DEFAULT_UPLOAD_CONCURRENCY = 8;
 export const DEFAULT_MAX_IN_FLIGHT_BYTES = 4 * 1024 * 1024;
 export const MAX_UPLOAD_TIMEOUT_MS = 600_000;
+const MAX_IDLE_UPLOAD_SESSIONS = 4;
+const UPLOAD_SESSION_IDLE_MS = 45_000;
 const fail = (suffix, status = 502) => { throw protocolError(`NATIVE_IMAGE_UPLOAD_${suffix}`, status); };
 const mimeTypes = new Set(['image/png', 'image/jpeg', 'image/webp','text/plain']);
 const drainError = () => {};
+const idleUploadSessions = [];
+
+function uploadPoolKey() {
+  const proxy = resolveOutboundProxy(ORIGIN);
+  return proxy ? crypto.createHash('sha256').update(proxy.href).digest('hex').slice(0, 16) : 'direct';
+}
+
+function takePooledUploadSession(poolKey) {
+  for (let i = idleUploadSessions.length - 1; i >= 0; i--) {
+    const entry = idleUploadSessions[i];
+    if (entry.dead || entry.session.destroyed || entry.session.closed) {
+      entry.dispose();
+      continue;
+    }
+    if (entry.poolKey === poolKey) {
+      entry.detach();
+      return entry.session;
+    }
+  }
+  return null;
+}
+
+function putPooledUploadSession(poolKey, session) {
+  if (!session || session.destroyed || session.closed) return false;
+  while (idleUploadSessions.length >= MAX_IDLE_UPLOAD_SESSIONS) {
+    idleUploadSessions[0].dispose();
+  }
+  const entry = {
+    poolKey,
+    session,
+    dead: false,
+    timer: null,
+    onDead() {
+      entry.dead = true;
+      entry.dispose();
+    },
+    detach() {
+      clearTimeout(entry.timer);
+      const idx = idleUploadSessions.indexOf(entry);
+      if (idx >= 0) idleUploadSessions.splice(idx, 1);
+      try {
+        session.removeListener?.('error', entry.onDead);
+        session.removeListener?.('close', entry.onDead);
+        session.removeListener?.('goaway', entry.onDead);
+        session.removeListener?.('frameError', entry.onDead);
+      } catch {}
+    },
+    dispose() {
+      entry.detach();
+      try { session.on?.('error', drainError); } catch {}
+      try { session.destroy(); } catch {}
+    },
+  };
+  session.on?.('error', entry.onDead);
+  session.on?.('close', entry.onDead);
+  session.on?.('goaway', entry.onDead);
+  session.on?.('frameError', entry.onDead);
+  entry.timer = setTimeout(() => entry.dispose(), UPLOAD_SESSION_IDLE_MS);
+  entry.timer.unref?.();
+  idleUploadSessions.push(entry);
+  return true;
+}
+
+export function clearUploadSessionPool() {
+  while (idleUploadSessions.length) idleUploadSessions[0].dispose();
+}
 
 /** Ephemeral in-memory per-account hash -> blobId LRU cache. Never stores image bytes or persists to disk. */
 export function createImageBlobCache({ maxEntries = 2048, ttlMs = 15 * 60 * 1000, now = Date.now } = {}) {
@@ -84,7 +152,7 @@ export async function uploadNativeImages(
   token,
   images,
   { signal, timeoutMs = 60000, concurrency = DEFAULT_UPLOAD_CONCURRENCY, maxInFlightBytes = DEFAULT_MAX_IN_FLIGHT_BYTES, onUploaded } = {},
-  { connect = connectHttp2 } = {},
+  { connect = connectHttp2, poolSessions = connect === connectHttp2 } = {},
 ) {
   validateImages(images);
   if (!images.length) return [];
@@ -107,7 +175,8 @@ export async function uploadNativeImages(
   ) fail('INVALID_RESPONSE');
   if (signal?.aborted) fail('CANCELLED', 499);
   const deadline = Date.now() + timeoutMs;
-  let session, timeout, sessionFailed = false, batchError = null;
+  const poolKey = poolSessions ? uploadPoolKey() : null;
+  let session, timeout, sessionFailed = false, sessionGoaway = false, batchError = null;
   let inFlightBytes = 0, activeUploads = 0;
   const activeStops = new Set();
   const budgetWaiters = [];
@@ -198,6 +267,7 @@ export async function uploadNativeImages(
     }
   });
   const onSessionError = () => { sessionFailed = true; stopAll(protocolError('NATIVE_IMAGE_UPLOAD_RESET', 502)); };
+  const onSessionGoaway = () => { sessionGoaway = true; };
   const uploadOne = async (image) => {
     await acquireByteBudget(image.data.length);
     try {
@@ -220,11 +290,15 @@ export async function uploadNativeImages(
   const onSignalAbort = () => wakeBudgetWaiters();
   signal?.addEventListener('abort', onSignalAbort, { once: true });
   try {
-    try { session = connect(ORIGIN, { settings: { enablePush: false, maxHeaderListSize: 8192 } }); } catch { fail('RESET'); }
+    if (poolSessions) session = takePooledUploadSession(poolKey);
+    if (!session) {
+      try { session = connect(ORIGIN, { settings: { enablePush: false, maxHeaderListSize: 8192 } }); } catch { fail('RESET'); }
+    }
     if (!session || typeof session.request !== 'function') fail('RESET');
     try { session.socket?.setKeepAlive?.(true, 15_000); } catch {}
     session.on?.('error', onSessionError);
     session.on?.('close', onSessionError);
+    session.on?.('goaway', onSessionGoaway);
     timeout = setTimeout(() => { stopAll(protocolError('NATIVE_IMAGE_UPLOAD_TIMEOUT', 504)); try { session.destroy(); } catch {} }, Math.max(1, deadline - Date.now()));
     const results = new Array(images.length);
     const workerCount = Math.min(concurrency, images.length);
@@ -256,7 +330,15 @@ export async function uploadNativeImages(
     clearTimeout(timeout);
     signal?.removeEventListener('abort', onSignalAbort);
     wakeBudgetWaiters();
-    try { session?.on?.('error', drainError); session?.removeListener?.('error', onSessionError); session?.removeListener?.('close', onSessionError); } catch {}
-    try { session?.destroy(); } catch {}
+    try {
+      session?.removeListener?.('error', onSessionError);
+      session?.removeListener?.('close', onSessionError);
+      session?.removeListener?.('goaway', onSessionGoaway);
+    } catch {}
+    const canPool = poolSessions && !sessionFailed && !sessionGoaway && !batchError && !signal?.aborted && session && !session.destroyed && !session.closed;
+    if (!canPool || !putPooledUploadSession(poolKey, session)) {
+      try { session?.on?.('error', drainError); } catch {}
+      try { session?.destroy(); } catch {}
+    }
   }
 }

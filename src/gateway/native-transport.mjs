@@ -16,6 +16,7 @@ import {
   frameGrpcMessage,
   NATIVE_VERSION,
   GATEWAY_USER_AGENT,
+  FEATURE_MODE_JANUS_REMY,
 } from "../../native-wire/robin-current.mjs";
 import { fault } from "./oauth-client-defaults.mjs";
 import { PROMPT_MAX_BYTES } from "../openai-contract.mjs";
@@ -53,6 +54,7 @@ export function openDirectTurn(
     thinkingLevel = 2,
     smartModelSelection = false,
     temporaryChat = true,
+    featureMode,
     continuation,
     compressRequest = false,
     singleText = false,
@@ -87,6 +89,9 @@ export function openDirectTurn(
   if (signal?.aborted) throw fault("REQUEST_CANCELLED", 499);
   const text = messages[0].content;
   if (Buffer.byteLength(text) > PROMPT_MAX_BYTES) throw fault("PROMPT_TOO_LARGE", 413);
+  const selectedFeatureMode = featureMode !== undefined ? featureMode
+    : temporaryChat && !smartModelSelection && !allowNativeTools && [1, 3, 8].includes(modeCategory)
+      ? FEATURE_MODE_JANUS_REMY : undefined;
   const initial = buildConsumerToolInitial({
     // The committed prefetch below carries the full text. An empty draft
     // avoids duplicating it; image references still belong on the initial query.
@@ -96,6 +101,7 @@ export function openDirectTurn(
     thinkingLevel,
     smartModelSelection,
     temporaryChat,
+    featureMode: selectedFeatureMode,
     continuation,
     allowNativeTools,
     clientMetadata: {

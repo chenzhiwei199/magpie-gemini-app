@@ -11,7 +11,7 @@ export function contextReferences(built) {
   let chunk=[], size=0;
   for(const block of blocks.slice(0,-1)){
     chunk.push(block);size+=Buffer.byteLength(block)+2;
-    if(size>=48*1024){docs.push(textDoc(chunk.join('\n\n')));chunk=[];size=0;}
+    if(size>=56*1024){docs.push(textDoc(chunk.join('\n\n')));chunk=[];size=0;}
   }
   if(built.images.length+docs.length>MAX_IMAGES)return;
   const first=built.images.length+1,n=docs.length;

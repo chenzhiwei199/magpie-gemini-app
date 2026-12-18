@@ -1,6 +1,24 @@
 // Bounded admin diagnostics. Upstream error headers are text, never executable HTML.
 import { NATIVE_RESPONSE_LIMITS } from './native-response-limits.mjs';
 import { NATIVE_MODELS } from '../openai-contract.mjs';
+// Only a full service attribution, not a model mentioned in fallback prose.
+export function namedAttribution(value) {
+  if (typeof value !== 'string') return null;
+  const en = /^Used (?:Gemini )?(?:4 )?(Neon|Carbon)(?: (?:Low|Medium|High))?(?: model)?$/i.exec(value);
+  const display = /^(?:Gemini )?(?:4 )?(Neon|Carbon)(?: (?:Low|Medium|High))?$/i.exec(value);
+  const zh = /^使用了(?:“4 (Neon|Carbon)”| 4 (Neon|Carbon) 模型)$/.exec(value);
+  const name = en?.[1] ?? display?.[1] ?? zh?.[1] ?? zh?.[2];
+  if (!name) return null;
+  return name.toLowerCase() === 'carbon' ? '4 Carbon' : '4 Neon';
+}
+export function hasHydrogenAttribution(value) {
+  if (typeof value !== 'string') return false;
+  return (
+    /^Used (?:Gemini )?(?:4 )?(?:Hydrogen|Helium)(?: (?:Low|Medium|High))?(?: model)?$/i.test(value) ||
+    /^(?:Gemini )?(?:4 )?(?:Hydrogen|Helium)(?: (?:Low|Medium|High))?$/i.test(value) ||
+    /^使用了(?:“(?:4 )?(?:Hydrogen|Helium)”| (?:4 )?(?:Hydrogen|Helium) 模型)$/i.test(value)
+  );
+}
 const bounded = (value, min, max) =>
   Number.isSafeInteger(value) && value >= min && value <= max ? value : null;
 const TOOL_PROTOCOL_REASONS = new Set([
@@ -105,6 +123,8 @@ export function safeNativeEvidence(value) {
     receivedBytes: bounded(value.receivedBytes, 0, NATIVE_RESPONSE_LIMITS.wireBytes + NATIVE_RESPONSE_LIMITS.queuedBytes),
     observedMode: bounded(value.observedMode, 0, 64),
     observedThinking: bounded(value.observedThinking, 0, 4),
+    ...(bounded(value.requestedMode, 0, 64) !== null ? { requestedMode: value.requestedMode } : {}),
+    ...(['missing', 'matched', 'different'].includes(value.modelAttribution) ? { modelAttribution: value.modelAttribution } : {}),
     ...(fallback !== null ? { fallback } : {}),
     ...(downgradeReason !== null ? { downgradeReason } : {}),
     ...(['frame_count', 'wire_bytes'].includes(value.nativeResponseLimitReason) ? { nativeResponseLimitReason: value.nativeResponseLimitReason } : {}),

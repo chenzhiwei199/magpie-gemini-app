@@ -7,13 +7,27 @@ import { canCompleteInterruptedOutput } from '../../src/gateway/output-recovery.
 import { measurePromptImagePayload, estimateUsage } from '../../src/openai-usage.mjs';
 import { toChatAnnotations, normalizeChatRequest } from '../../src/openai-contract.mjs';
 import { temporaryTurns } from './temporary-turns.mjs';
+import { armedWitness } from './named-witness.mjs';
 import { schedulePanel } from './reuse-panel.mjs';
-import { normalizeOpenCodeModelId } from './models.js';
+import { normalizeOpenCodeModelId, namedModelUnavailable } from './models.js';
 
 const KEEPALIVE_INTERVAL_MS = 15_000;
 const DEFAULT_TIMEOUT_MS = 600_000;
+const NON_RETRYABLE_CODES = new Set([
+  'MODEL_DOWNGRADE_REJECTED',
+  'MODEL_UNAVAILABLE_FOR_TIER',
+  'NATIVE_TURN_TIMEOUT',
+]);
 
 function failureMessage(error) {
+  if (error?.code === 'MODEL_DOWNGRADE_REJECTED') {
+    const e = error.nativeEvidence;
+    const details = [
+      ['requested mode', e?.requestedMode], ['observed mode', e?.observedMode],
+      ['attribution', e?.modelAttribution], ['fallback', e?.fallback], ['reason', e?.downgradeReason],
+    ].filter(([, value]) => value != null).map(([name, value]) => `${name}=${value}`);
+    return `[MODEL_DOWNGRADE_REJECTED] Gemini did not confirm the requested model${details.length ? ` (${details.join(', ')})` : ''}. The unverified response was rejected.`;
+  }
   if (error?.code === 'NATIVE_QUOTA_INSUFFICIENT') return 'Gemini reports insufficient quota for the requested model.';
   if (error?.code === 'NATIVE_QUOTA_EXHAUSTED' || error?.code === 'NATIVE_RATE_LIMITED') return 'Gemini reported a quota or rate limit for the requested model.';
   if (error?.code === 'NATIVE_TURN_TIMEOUT') return 'Gemini did not finish before the progress or total time limit. Check the last tool result before continuing; split large writes into sections.';
@@ -66,11 +80,19 @@ function failureMessage(error) {
   if (error?.code === 'NATIVE_RESPONSE_LIMIT' || error?.code === 'NATIVE_RECEIVE_LIMIT') {
     return `Gemini upstream response exceeded the safety size limit (${error.code}).`;
   }
+  if (error?.code === 'INCOMPLETE_NATIVE_RESPONSE') {
+    const frames = Number.isInteger(ev?.frameCount) && ev.frameCount > 0 ? ` after ${ev.frameCount} upstream frames` : '';
+    return `Gemini upstream closed the stream before marking the response complete${frames} (INCOMPLETE_NATIVE_RESPONSE).`;
+  }
   return error?.upstreamMessage ? `${error.code || 'UPSTREAM_ERROR'}: ${error.upstreamMessage}` : error?.message || error?.code || 'Generation failed';
 }
 
 function jsonErrorResponse(error) {
-  const status = Number.isInteger(error?.status) && error.status >= 400 && error.status < 600
+  // "Served the named model" is a precondition, not a malformed request.
+  // A Codex prompt_cache_key makes Magpie replay a 400/422 without the key.
+  // Keep that compatibility retry and 5xx transport recovery off this path.
+  const status = error?.code === 'MODEL_DOWNGRADE_REJECTED' ? 412
+    : Number.isInteger(error?.status) && error.status >= 400 && error.status < 600
     ? error.status
     : error?.code === 'NATIVE_PERMISSION_OR_AUTH' ||
         error?.code === 'OAUTH_REFRESH_FAILED' ||
@@ -105,7 +127,10 @@ function jsonErrorResponse(error) {
     }),
     {
       status,
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        ...(NON_RETRYABLE_CODES.has(code) ? { 'x-should-retry': 'false' } : {}),
+      },
     },
   );
 }
@@ -159,20 +184,26 @@ export function createOpenCodeFetch({
   fallbackFetch = globalThis.fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   progressTimeoutMs = Math.min(300_000,timeoutMs),
-  maxTransportRetryElapsedMs = Math.min(180_000, Math.floor(timeoutMs / 2)),
+  maxTransportRetryElapsedMs = Math.min(45_000, Math.floor(timeoutMs / 2)),
   minRetryRemainingMs = Math.min(30_000, Math.floor(timeoutMs / 4)),
   keepaliveMs = KEEPALIVE_INTERVAL_MS,
+  blobCache: initialBlobCache,
+  sessions: initialSessions,
+  postToolIdleMs,
+  maxPostToolThoughtHoldMs,
   postOutputIdleMs,
   postOutputToolIdleMs,
+  maxPostOutputThoughtHoldMs,
   preToolTextHoldBytes,
 } = {}) {
   if (typeof resolveAccessToken !== 'function') {
     throw new TypeError('resolveAccessToken is required');
   }
-  const blobCache = createImageBlobCache();
-  const sessions = temporaryTurns();
+  const defaultBlobCache = initialBlobCache ?? createImageBlobCache();
+  const defaultSessions = initialSessions ?? temporaryTurns();
 
   async function runWithRetry({ rawBody, headers, requestedModel, signal, onDelta, getOutputCommitState, onModelResolved, measuredInput }) {
+    const witness = await armedWitness(headers, requestedModel);
     let attempts = 0;
     const kindRetries = new Map();
     let recoveryCode;
@@ -183,6 +214,18 @@ export function createOpenCodeFetch({
 
     while (true) {
       const attemptStartedAt = Date.now();
+      const timing = { attempt: attempts + 1, stream: Boolean(rawBody.stream), verified_buffer: Boolean(witness) };
+      const mark = name => { timing[name] ??= Date.now() - attemptStartedAt; };
+      const diagnostic = {
+        event(name) {
+          const key = {
+            upload_ready:'upload_ready_ms', transport_open:'open_ms', peer_headers:'headers_ms',
+            model_verified:'verified_ms', first_native_text:'native_text_ms',
+            model_complete:'complete_ms', provider_success:'success_ms', provider_failure:'failure_ms',
+          }[name];
+          if (key) mark(key);
+        },
+      };
       const remainingMs = requestDeadline - attemptStartedAt;
       if (remainingMs <= 0) {
         throw Object.assign(new Error('Gemini did not finish before the total request time limit.'), {
@@ -195,6 +238,9 @@ export function createOpenCodeFetch({
       let currentToken;
       let currentTier;
       let currentEpoch;
+      let currentAccountScope;
+      let activeBlobCache = defaultBlobCache;
+      let activeSessions = defaultSessions;
       try {
         const resolved = await resolveAccessToken({ signal, forceRefresh: authRefreshed });
         if (typeof resolved === 'string') {
@@ -204,6 +250,13 @@ export function createOpenCodeFetch({
           currentToken = resolved?.accessToken;
           currentTier = resolved?.subscriptionTier ?? getSubscriptionTier();
           currentEpoch = resolved?.accountEpoch;
+          if (resolved?.blobCache) activeBlobCache = resolved.blobCache;
+          if (resolved?.sessions) activeSessions = resolved.sessions;
+          if (typeof resolved?.accountScope === 'string' && resolved.accountScope) {
+            currentAccountScope = `${resolved.accountScope}:${currentEpoch ?? 0}`;
+          } else if (currentEpoch !== undefined) {
+            currentAccountScope = `epoch:${currentEpoch}`;
+          }
         }
         if (typeof currentToken !== 'string' || !currentToken) {
           throw Object.assign(new Error('OAuth did not return a valid access token'), {
@@ -229,6 +282,11 @@ export function createOpenCodeFetch({
       }
 
       // Compute effective model & gemini-auto AFTER resolving the active account's token and tier.
+      if (namedModelUnavailable(requestedModel, currentTier)) {
+        throw Object.assign(new Error(`${requestedModel} requires an eligible Google AI Pro or Ultra account.`), {
+          code: 'MODEL_UNAVAILABLE_FOR_TIER', status: 412,
+        });
+      }
       const effectiveModel = currentTier === 'free' ? 'gemini-auto' : requestedModel;
       const isAuto = effectiveModel === 'gemini-auto';
       const payload = { ...rawBody, model: effectiveModel };
@@ -246,13 +304,14 @@ export function createOpenCodeFetch({
         payload.thinking_level = 1;
       }
       onModelResolved?.(effectiveModel);
+      mark('auth_ms');
 
       const provider = new NativeDirectProvider(
         { getValidAccessToken: async () => currentToken },
         {
           openTurn,
           ...(uploadImages ? { uploadImages } : {}),
-          blobCache,
+          blobCache: activeBlobCache,
           modelAlias: payload.model,
           allowAutoModel: isAuto,
           timeoutMs: attemptTimeoutMs,
@@ -263,7 +322,7 @@ export function createOpenCodeFetch({
       let temporaryReason;
       const sessionId = headers.get('x-magpie-session');
       const referencesAllowed=useContextReferences(sessionId,headers.get('x-magpie-subagent'));
-      const temporaryTurn = sessions.begin(headers,currentEpoch,body,signal,reason => { temporaryReason = reason; },referencesAllowed);
+      const temporaryTurn = activeSessions.begin(headers,currentEpoch,body,signal,reason => { temporaryReason = reason; },referencesAllowed);
       const sessionTag = temporaryReason && sessionId ? crypto.createHash('sha256').update(sessionId).digest('hex').slice(0,12) : 'none';
       if (temporaryReason === 'native_search') console.error(`[gemini-app/temporary] bypass reason=native_search session_tag=${sessionTag}`);
       const wireNote = (continued, bytes, parent, outcome, rawBytes, refs) => {
@@ -278,9 +337,16 @@ export function createOpenCodeFetch({
         if (sessionId && temporaryTurn) schedulePanel();
       };
       try {
-        return await provider.runTurn('opencode-session', body, onDelta, {
+        // A deliberately armed acceptance session must not release a tool or text
+        // before the final upstream evidence has been checked and recorded.
+        const result = await provider.runTurn('opencode-session', body, witness ? () => {} : async event => {
+          if (event.modelProgress) mark('role_ms');
+          if (event.content || event.call) mark('output_ms');
+          await onDelta(event);
+        }, {
           preNormalized:true, temporaryTurn, wireNote, useContextReferences:referencesAllowed,
-          incrementalOutput: Boolean(payload.stream),
+          nativeDiagnostic: diagnostic,
+          incrementalOutput: !witness && Boolean(payload.stream),
           deferToolCalls: true,
           signal,
           recoveryCode,
@@ -288,25 +354,58 @@ export function createOpenCodeFetch({
           getOutputCommitState,
           timeoutMs: attemptTimeoutMs,
           progressTimeoutMs: attemptProgressTimeoutMs,
+          ...(currentAccountScope ? { accountScope: currentAccountScope } : {}),
+          ...(postToolIdleMs !== undefined ? { postToolIdleMs } : {}),
+          ...(maxPostToolThoughtHoldMs !== undefined ? { maxPostToolThoughtHoldMs } : {}),
           ...(postOutputIdleMs !== undefined ? { postOutputIdleMs } : {}),
           ...(postOutputToolIdleMs !== undefined ? { postOutputToolIdleMs } : {}),
+          ...(maxPostOutputThoughtHoldMs !== undefined ? { maxPostOutputThoughtHoldMs } : {}),
           ...(preToolTextHoldBytes !== undefined ? { preToolTextHoldBytes } : {}),
         });
+        const resEv = result?.nativeEvidence;
+        if (Number.isInteger(result?.frames)) timing.frames = result.frames;
+        if (Number.isInteger(resEv?.receivedBytes)) timing.rx_bytes = resEv.receivedBytes;
+        if (Number.isInteger(resEv?.nativeTextBytes)) timing.raw_text_bytes = resEv.nativeTextBytes;
+        if (Number.isInteger(resEv?.nativeThoughtBytes)) timing.thought_bytes = resEv.nativeThoughtBytes;
+        if (Number.isInteger(resEv?.nativeCompletenessState)) timing.completeness_state = resEv.nativeCompletenessState;
+        if (Array.isArray(result?.calls)) timing.parsed_calls = result.calls.length;
+        if (witness) {
+          await witness.accepted(result);
+          if (result.content) await onDelta({content: result.content});
+          for (const call of result.calls) await onDelta({call});
+        }
+        return result;
       } catch (err) {
+        const errEv = err?.nativeEvidence;
+        timing.error_code = typeof err?.code === 'string' && err.code ? err.code : 'UPSTREAM_ERROR';
+        if (err?.postToolIdleStall) timing.stall = 'post_tool_idle';
+        else if (err?.postOutputIdleStall) timing.stall = 'post_output_idle';
+        else if (err?.preToolOutputIdleStall) timing.stall = 'pre_tool_output_idle';
+        if (Number.isInteger(errEv?.frameCount)) timing.frames = errEv.frameCount;
+        if (Number.isInteger(errEv?.receivedBytes)) timing.rx_bytes = errEv.receivedBytes;
+        if (Number.isInteger(errEv?.nativeTextBytes)) timing.raw_text_bytes = errEv.nativeTextBytes;
+        if (Number.isInteger(errEv?.nativeThoughtBytes)) timing.thought_bytes = errEv.nativeThoughtBytes;
+        if (Number.isInteger(errEv?.nativeCompletenessState)) timing.completeness_state = errEv.nativeCompletenessState;
+        if (witness && err?.code === 'MODEL_DOWNGRADE_REJECTED') {
+          await witness.rejected(err.nativeEvidence);
+          throw err;
+        }
         const attemptElapsedMs = Date.now() - attemptStartedAt;
         const remainingAfterMs = requestDeadline - Date.now();
         const commitState = getOutputCommitState();
         const committed = commitState.publishedBytes > 0 || commitState.toolCallCount > 0;
         if (!committed && !signal?.aborted) {
           if ((err?.code === 'NATIVE_PERMISSION_OR_AUTH' || err?.code === 'NATIVE_AUTH_REJECTED') && !authRefreshed && remainingAfterMs >= Math.min(1000, minRetryRemainingMs)) {
+            timing.retrying = 'auth_refresh';
             authRefreshed = true;
             continue;
           }
           const kind = automaticRecoveryKind(err, payload.model, { allowAutoModel: isAuto });
           const kindLimit = kind === 'tool_protocol' || kind === 'structured_output' ? 2 : 1;
           const usedForKind = kindRetries.get(kind) ?? 0;
-          const transportTooLong = kind === 'transport' && attemptElapsedMs >= maxTransportRetryElapsedMs;
-          if (kind && kind !== 'quota' && !transportTooLong && remainingAfterMs >= minRetryRemainingMs && attempts < 2 && usedForKind < kindLimit) {
+          const retryTooLong = (kind === 'transport' || kind === 'incomplete_response') && attemptElapsedMs >= maxTransportRetryElapsedMs;
+          if (kind && kind !== 'quota' && !retryTooLong && remainingAfterMs >= minRetryRemainingMs && attempts < 2 && usedForKind < kindLimit) {
+            timing.retrying = kind;
             attempts++;
             kindRetries.set(kind, usedForKind + 1);
             recoveryCode = err.code;
@@ -315,7 +414,11 @@ export function createOpenCodeFetch({
           }
         }
         throw err;
-      } finally { temporaryTurn?.end?.(); }
+      } finally {
+        temporaryTurn?.end?.();
+        timing.end_ms = Date.now() - attemptStartedAt;
+        console.error(`[gemini-app/timing] session_tag=${sessionTag} ${JSON.stringify(timing)}`);
+      }
     }
   }
 
@@ -579,6 +682,7 @@ export function createOpenCodeFetch({
               error: {
                 code: err?.code || 'UPSTREAM_ERROR',
                 message: failureMessage(err),
+                ...(NON_RETRYABLE_CODES.has(err?.code) ? { retryable: false } : {}),
               },
               incomplete: true,
             })}\n\n`,

@@ -14,7 +14,7 @@ import { decodePassiveQuota, mergeQuotaObservation } from './gateway/quota.mjs';
 import { uploadNativeImages, createImageBlobCache } from './gateway/image-upload.mjs';
 import { downloadRemoteImages } from './gateway/image-download.mjs';
 import { quotaDowngradeCode } from './gateway/quota-failover.mjs';
-import { inspectNativeOutput, stripLeakedGroundingPrompt } from './gateway/output-recovery.mjs';
+import { inspectNativeOutput, extractNativeThoughtSummary, stripLeakedGroundingPrompt } from './gateway/output-recovery.mjs';
 import { TOOL_ERRORS, STRUCTURED_OUTPUT_ERRORS, toolRecoveryInstruction } from './gateway/automatic-recovery.mjs';
 import { validateStructuredOutputText } from './gateway/structured-output.mjs';
 import { mapNativeSearchAnnotations, extractNativeSearchSources } from './gateway/native-search-citations.mjs';
@@ -40,7 +40,9 @@ const utf8 = new TextDecoder('utf-8', { fatal: true });
 const ASYNC_DEEP_THINK_PLACEHOLDER_RE = /^\s*I'm on it\.\s*Responses with Deep Think can take some time, so check back in a bit\.\s*https?:\/\/googleusercontent\.com\/agentic_processing_chip\/\d+\s*$/i;
 const CLOSING_FENCE_LINE_RE = /^ {0,3}`{3,}/;
 const PENDING_TOOL_OPEN_RE = /^ {0,3}`{3,}[ \t]*t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?[ \t]*$/;
-const PRE_TOOL_TEXT_HOLD_BYTES = 8192;
+export const PRE_TOOL_TEXT_HOLD_BYTES = 512;
+const MAX_PENDING_REASONING_ITEMS = 32;
+const MAX_PENDING_REASONING_BYTES = 65536;
 
 /** Pure idle deadline selector for NativeDirectProvider.runTurn().
  * Preserves strict priority: an enabled lower-priority timer never runs while
@@ -153,6 +155,7 @@ function frameInfo(bytes, onHandle) {
     }
   }
   info.outputShape = inspectNativeOutput(fields);
+  info.thoughtSummary = extractNativeThoughtSummary(fields);
   info.quotaObservation = decodePassiveQuota(client.payload);
   return info;
 }
@@ -414,8 +417,13 @@ export class NativeDirectProvider {
       messages = [{role:'user',content:'Continue this same temporary conversation. The preceding instructions and tool contract remain in force. Only the new caller messages follow.'+recovered+links+'\n'+userText}];
       images = []; // suffix is text-only; prior images are in the verified parent turn
     } else if (session && context.useContextReferences && Buffer.byteLength(messages[0].content)>=48*1024) {
-      refs=contextReferences(body[CANONICAL_BUILT]);
-      if(refs){images=[...images,...refs.documents];messages=[{role:'user',content:refs.query}];}
+      const promptBytes = Buffer.byteLength(messages[0].content);
+      const candidateRefs = contextReferences(body[CANONICAL_BUILT]);
+      if (candidateRefs && (candidateRefs.documents.length > 1 || promptBytes >= 128 * 1024)) {
+        refs = candidateRefs;
+        images = [...images, ...refs.documents];
+        messages = [{ role: 'user', content: refs.query }];
+      }
     }
     messages = appendRecovery(messages);
     const isAutoModel = this.allowAutoModel && body.model === 'gemini-auto';
@@ -442,8 +450,13 @@ export class NativeDirectProvider {
       ? setTimeout(() => stop(protocolError('NATIVE_TURN_TIMEOUT', 504)), context.progressTimeoutMs) : null;
     let textHighWater = 0, modelThoughtHighWater = 0, progressAnnounced = false;
     let modelVerifiedObserved = false, nativeTextObserved = false, modelCompleteObserved = false;
+    let postAnswerChipObserved = false;
     const seenThoughtSteps = new Set();
     let pendingThoughtStepKey = null;
+    const seenReasoningSteps = new Set();
+    const pendingReasoning = [];
+    let pendingReasoningBytes = 0;
+    let modelThoughtSynced = '';
     const bounded = promise => Promise.race([promise, deadline]);
     const requiresHydrogen = body.model === 'gemini-hydrogen';
     const expectedName = body.model === 'gemini-neon' ? '4 Neon' : body.model === 'gemini-carbon' ? '4 Carbon' : null;
@@ -458,6 +471,7 @@ export class NativeDirectProvider {
     let emptyResponseReason = null, outputObserved = false, responseLimitReason = null, outputFailureReason = null;
     const outputShape = { nativeShareableTextBytes: 0, nativeThoughtsPresent: false, nativeThoughtBytes: 0, nativeStructuredOutputPresent: false, nativeRefusalPresent: false };
     const incremental = context.incrementalOutput === true && !body.response_format;
+    const allowReasoningStream = incremental && context.streamReasoning !== false && body.thinking_level !== 0;
     const identity = { id: 'chatcmpl-' + crypto.randomBytes(16).toString('hex'), created: Math.floor(Date.now() / 1000), model: body.model,
       [RESPONSE_TOOL_IDENTITIES]: body[RESPONSE_TOOL_IDENTITIES],
       requestedThinkingLevel: body.thinking_level, ignoredTokenParameters: ['max_tokens', 'max_completion_tokens'].filter(key => body[key] !== undefined),
@@ -514,7 +528,13 @@ export class NativeDirectProvider {
       if (!hasCall) text += splitter.preview();
       text = sanitizeVisible(text);
       if (holdPreToolText && publishedContent.length === 0) {
-        if (hasCall || splitter.state === 'tool_fence' || Buffer.byteLength(text) <= preToolTextHoldBytes) {
+        const canReleasePostAnswerText =
+          postAnswerChipObserved &&
+          !policy.forced &&
+          policy.choice !== 'required' &&
+          !ASYNC_DEEP_THINK_PLACEHOLDER_RE.test(rawText) &&
+          !softErrorReason(text, body, 0);
+        if (hasCall || splitter.state === 'tool_fence' || (!canReleasePostAnswerText && Buffer.byteLength(text) <= preToolTextHoldBytes)) {
           return '';
         }
       }
@@ -889,6 +909,7 @@ export class NativeDirectProvider {
               revisionCount++;
               thoughtHighWaterBytes = 0;
               allowThoughtRebase = false;
+              postAnswerChipObserved = false;
             }
             if (info.text !== rawText) {
               const progressAt = Date.now();
@@ -927,6 +948,31 @@ export class NativeDirectProvider {
           if (verifiedModel && context.incrementalOutput === true && !progressAnnounced) {
             progressAnnounced = true;
             await deliver({ modelProgress: true });
+          }
+          if (allowReasoningStream && rawText.length === 0 && publishedContent.length === 0 && publishedCalls === 0 && liveCalls.length === 0) {
+            const summarySteps = info.thoughtSummary?.steps ?? [];
+            if (summarySteps.length > 0) {
+              for (const step of summarySteps) {
+                if (seenReasoningSteps.has(step) || seenReasoningSteps.size >= 256) continue;
+                seenReasoningSteps.add(step);
+                const stepBytes = Buffer.byteLength(step);
+                if (pendingReasoning.length < MAX_PENDING_REASONING_ITEMS && pendingReasoningBytes + stepBytes <= MAX_PENDING_REASONING_BYTES) {
+                  pendingReasoning.push(step);
+                  pendingReasoningBytes += stepBytes;
+                }
+              }
+            } else if (typeof info.thoughtSummary?.modelThoughtText === 'string' && info.thoughtSummary.modelThoughtText.length > 0) {
+              const nextThought = info.thoughtSummary.modelThoughtText;
+              if (nextThought.startsWith(modelThoughtSynced) && nextThought.length > modelThoughtSynced.length) {
+                const deltaThought = nextThought.slice(modelThoughtSynced.length);
+                modelThoughtSynced = nextThought;
+                const deltaBytes = Buffer.byteLength(deltaThought);
+                if (pendingReasoning.length < MAX_PENDING_REASONING_ITEMS && pendingReasoningBytes + deltaBytes <= MAX_PENDING_REASONING_BYTES) {
+                  pendingReasoning.push(deltaThought);
+                  pendingReasoningBytes += deltaBytes;
+                }
+              }
+            }
           }
           let thoughtStepProgressed = false;
           if (thoughtStepKey !== null && !seenThoughtSteps.has(thoughtStepKey)) {
@@ -976,10 +1022,21 @@ export class NativeDirectProvider {
               allowThoughtRebase = false;
             }
           }
-          if (incremental && !liveToolError && modeMatches(observedMode) && attributionVerified() && (rebased || liveSyncedLength < rawText.length)) {
+          if (allowReasoningStream && verifiedModel && !liveToolError && publishedContent.length === 0 && publishedCalls === 0 && pendingReasoning.length > 0) {
+            const reasoning = pendingReasoning.join('');
+            pendingReasoning.length = 0;
+            pendingReasoningBytes = 0;
+            await deliver({ reasoning, response: { ...identity, thinkingLevel: observedThinking } });
+          }
+          let postAnswerChipJustObserved = false;
+          if (!postAnswerChipObserved && verifiedModel && rawText.length > 0 && info.thoughtSummary?.postAnswerChip === true) {
+            postAnswerChipObserved = true;
+            postAnswerChipJustObserved = true;
+          }
+          if (incremental && !liveToolError && modeMatches(observedMode) && attributionVerified() && (rebased || postAnswerChipJustObserved || liveSyncedLength < rawText.length)) {
             if (rebased) {
               await publish([]);
-            } else {
+            } else if (liveSyncedLength < rawText.length) {
               const delta = rawText.slice(liveSyncedLength);
               liveSyncedLength = rawText.length;
               try {
@@ -996,6 +1053,8 @@ export class NativeDirectProvider {
                   throw splitError;
                 }
               }
+            } else {
+              await publish([]);
             }
             // Once valid output or tool_call(s) have been parsed and the model begins hallucinating
             // a fake [Caller tool result], stop upstream immediately instead of waiting

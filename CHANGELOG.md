@@ -2,6 +2,17 @@
 
 All notable changes in this Magpie-focused community fork of `opencode-gemini-app` (`0.1.7`, upstream [`ShawTim/gemini-app2api`](https://github.com/ShawTim/gemini-app2api)) are documented below.
 
+## 0.1.7-magpie.19
+
+- **HTTP/2 generation session pooling & 16 KiB gRPC gzip**: Added bounded per-token/proxy HTTP/2 session pooling (`MAX_IDLE_NATIVE_SESSIONS = 8`, `45,000 ms` idle TTL, automatic pre-header reconnect on stale socket failure, `clearNativeSessionPool`) for `robinfrontend-pa.googleapis.com` and lowered `MIN_COMPRESS_REQUEST_BYTES` from `64 KiB` to `16 KiB` in `src/gateway/native-transport.mjs`.
+- **Zero-upload Turn-1 inline compressed prompts**: Scoped `contextReferences` attachment splitting in `src/native-provider.mjs` to turns with multiple chunks (`documents.length > 1`) or `>= 128 KiB` prompt size so fresh Codex sessions (`~60 KiB` policy payload) compress inline down to `~2.7 KiB` over gRPC gzip without a cold attachment upload round-trip.
+- **Immediate post-answer chip release for short replies**: Detected collapsed post-answer summary chips (`ClientGenerateResponse.field 6` inner `field 14 != 0`) in `src/gateway/output-recovery.mjs` (`postAnswerChip`) to release verified `<= 512 B` plain-text replies immediately ahead of the trailing `field 9 = 1` seal frame while keeping tool calls and soft-error boilerplate held for automatic recovery.
+
+## 0.1.7-magpie.18
+
+- **Verified streaming reasoning (`reasoning_content`)**: Added `extractNativeThoughtSummary` in `src/gateway/output-recovery.mjs` to decode `ClientGenerateResponse.field 6` (`sub 13`) thinking cards and `ModelResponse.field 12.1` thought deltas, streaming `choices[0].delta.reasoning_content` after model/attribution verification (holding pre-verification placeholder frames safely for clean HTTP error responses) and advertising `capabilities.reasoning` in `extensions/opencode/models.js` with `reasoning_ms` timing telemetry in `extensions/opencode/fetch.js`.
+- **Lowered pre-tool text hold threshold (`512 B`)**: Reduced `PRE_TOOL_TEXT_HOLD_BYTES` from `8,192` to `512` bytes in `src/native-provider.mjs` so multi-sentence prose streams progressively while short pre-tool preambles remain held until tool JSON validation succeeds.
+
 ## 0.1.7-magpie.17
 
 - **Manual model `featureMode = 41` in temporary chat (`magpie.14`–`magpie.17`)**: Added `ClientGenerateRequest` field `26 = 41` (`FEATURE_MODE_JANUS_REMY`) in `native-wire/robin-current.mjs`, `native-wire/consumer-tool-codec.mjs`, and `src/gateway/native-transport.mjs` for manual model modes `1` (`gemini-hydrogen`), `3` (`gemini-neon`), and `8` (`gemini-carbon`) when `temporaryChat` is enabled and neither `smartModelSelection` nor native tools are active, preventing upstream temporary-chat requests from silently routing to `Auto` (`mode 6`) while keeping `gemini-flash-lite` (`mode 6`) and `gemini-auto` unchanged.

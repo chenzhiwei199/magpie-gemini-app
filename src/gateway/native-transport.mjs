@@ -22,11 +22,16 @@ import { fault } from "./oauth-client-defaults.mjs";
 import { PROMPT_MAX_BYTES } from "../openai-contract.mjs";
 import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS } from './native-response-limits.mjs';
 import { observeNative } from './native-diagnostic.mjs';
-import { connectHttp2 } from './outbound-proxy.mjs';
+import { connectHttp2, resolveOutboundProxy } from './outbound-proxy.mjs';
 export const DEFAULT_HTTP2_PING_INTERVAL_MS = 45_000;
 export const DEFAULT_HTTP2_PING_TIMEOUT_MS = 30_000;
 export const DEFAULT_HTTP2_MAX_PINGS_WITHOUT_DATA = 16;
 export const MIN_CONNECT_ATTEMPT_TIMEOUT_MS = 5000;
+export const MIN_COMPRESS_REQUEST_BYTES = 16 * 1024;
+const MAX_IDLE_NATIVE_SESSIONS = 8;
+const NATIVE_SESSION_IDLE_MS = 45_000;
+const drainError = () => {};
+const idleNativeSessions = [];
 // Node v22 defaults Happy Eyeballs per-family attempt timeout to 250ms, which aborts
 // IPv4 connects over high-RTT VPN tunnels when IPv6 returns immediate EHOSTUNREACH.
 export function ensureConnectAttemptTimeout(minMs = MIN_CONNECT_ATTEMPT_TIMEOUT_MS) {
@@ -45,6 +50,74 @@ export const NATIVE_RPC =
 // ProcessQuery compatibility snapshot shared with native-wire/robin-current.mjs.
 // A protocol constant, not a runtime App dependency or copied device identity.
 export const NATIVE_COMPATIBILITY_VERSION = NATIVE_VERSION;
+
+function nativePoolKey(token) {
+  const proxy = resolveOutboundProxy(NATIVE_ORIGIN);
+  const proxyTag = proxy ? crypto.createHash("sha256").update(proxy.href).digest("hex").slice(0, 16) : "direct";
+  const tokenTag = crypto.createHash("sha256").update(token).digest("hex").slice(0, 24);
+  return `${proxyTag}:${tokenTag}`;
+}
+
+function takePooledNativeSession(poolKey) {
+  for (let i = idleNativeSessions.length - 1; i >= 0; i--) {
+    const entry = idleNativeSessions[i];
+    if (entry.dead || entry.session.destroyed || entry.session.closed || entry.session.connecting) {
+      entry.dispose();
+      continue;
+    }
+    if (entry.poolKey === poolKey) {
+      entry.detach();
+      return entry.session;
+    }
+  }
+  return null;
+}
+
+function putPooledNativeSession(poolKey, session) {
+  if (!session || session.destroyed || session.closed || session.connecting) return false;
+  while (idleNativeSessions.length >= MAX_IDLE_NATIVE_SESSIONS) {
+    idleNativeSessions[0].dispose();
+  }
+  const entry = {
+    poolKey,
+    session,
+    dead: false,
+    timer: null,
+    onDead() {
+      entry.dead = true;
+      entry.dispose();
+    },
+    detach() {
+      clearTimeout(entry.timer);
+      const idx = idleNativeSessions.indexOf(entry);
+      if (idx >= 0) idleNativeSessions.splice(idx, 1);
+      try {
+        session.removeListener?.("error", entry.onDead);
+        session.removeListener?.("close", entry.onDead);
+        session.removeListener?.("goaway", entry.onDead);
+        session.removeListener?.("frameError", entry.onDead);
+      } catch {}
+    },
+    dispose() {
+      entry.detach();
+      try { session.on?.("error", drainError); } catch {}
+      try { session.destroy?.(); } catch {}
+    },
+  };
+  session.on?.("error", entry.onDead);
+  session.on?.("close", entry.onDead);
+  session.on?.("goaway", entry.onDead);
+  session.on?.("frameError", entry.onDead);
+  entry.timer = setTimeout(() => entry.dispose(), NATIVE_SESSION_IDLE_MS);
+  entry.timer.unref?.();
+  idleNativeSessions.push(entry);
+  return true;
+}
+
+export function clearNativeSessionPool() {
+  while (idleNativeSessions.length) idleNativeSessions[0].dispose();
+}
+
 export function openDirectTurn(
   token,
   {
@@ -67,7 +140,7 @@ export function openDirectTurn(
     emitHeaders = false,
     diagnostic,
   } = {},
-  { connect = connectHttp2 } = {},
+  { connect = connectHttp2, poolSessions = connect === connectHttp2 } = {},
 ) {
   if (
     typeof token !== "string" ||
@@ -123,7 +196,7 @@ export function openDirectTurn(
   if (rawRequestBytes > 16 * 1024 * 1024) throw fault("PROMPT_TOO_LARGE", 413);
   // Standard per-message gRPC compression, not context compression. Length
   // limits apply BEFORE encoding. The user text and all tool IDs stay intact.
-  const compress = compressRequest && rawRequestBytes >= 64 * 1024;
+  const compress = compressRequest && rawRequestBytes >= MIN_COMPRESS_REQUEST_BYTES;
   const wire = Buffer.concat(grpcFrames.map(frame => {
     if (!compress || frame.length < 1024) return frameGrpcMessage(frame);
     const bytes = gzipSync(frame,{level:1});
@@ -134,6 +207,7 @@ export function openDirectTurn(
   }));
   const note = (name, values) => observeNative(diagnostic, 'event', name, values);
   note('transport_open', { mode: modeCategory, thinking: thinkingLevel, timeoutMs, bytes: wire.length });
+  const poolKey = poolSessions ? nativePoolKey(token) : null;
   let client,
     socket,
     connectionEnd = null,
@@ -145,6 +219,11 @@ export function openDirectTurn(
     pingInFlight = false,
     pingsSent = 0,
     lastInboundAt = Date.now(),
+    stopped = false,
+    reusedSession = false,
+    retriedFreshSession = false,
+    onClientError = null,
+    onGoaway = null,
     closed = false,
     ended = false,
     error = null,
@@ -165,6 +244,16 @@ export function openDirectTurn(
     if (!current) return;
     try { current.removeListener?.('end', socketEnd); } catch {}
     try { current.removeListener?.('close', socketClose); } catch {}
+  };
+  const detachClientListeners = () => {
+    const current = client;
+    if (!current) return;
+    if (onClientError) {
+      try { current.removeListener?.("error", onClientError); } catch {}
+    }
+    if (onGoaway) {
+      try { current.removeListener?.("goaway", onGoaway); } catch {}
+    }
   };
   const connectionEnded = (kind) => {
     if (closed || ended || connectionEnd) return;
@@ -189,16 +278,43 @@ export function openDirectTurn(
     pingInFlight = false;
   };
   const stop = () => {
+    if (stopped) return;
+    stopped = true;
     clearTimeout(timer);
     stopPing();
     signal?.removeEventListener("abort", abort);
     detachSocketListeners();
-    note('local_stream_close', { requestedCode: ended ? 0 : 8, rstCode: request?.rstCode });
-    try {
-      request?.close(ended ? http2.constants.NGHTTP2_NO_ERROR : http2.constants.NGHTTP2_CANCEL);
-    } catch {}
+    detachClientListeners();
     const session = client;
-    const destroy = () => { note('local_session_destroy'); try { session?.destroy(); } catch {} };
+    const req = request;
+    client = null;
+    request = null;
+    const rstCode = req?.rstCode;
+    const canReturnToPool =
+      poolKey !== null &&
+      ended === true &&
+      error === null &&
+      goawayCode === null &&
+      connectionEnd === null &&
+      httpStatus === 200 &&
+      grpcStatus === 0 &&
+      (!Number.isInteger(rstCode) || rstCode === 0) &&
+      session &&
+      !session.closed &&
+      !session.destroyed &&
+      !session.connecting;
+    if (canReturnToPool && putPooledNativeSession(poolKey, session)) {
+      return;
+    }
+    note('local_stream_close', { requestedCode: ended ? 0 : 8, rstCode });
+    try {
+      req?.close?.(ended ? http2.constants.NGHTTP2_NO_ERROR : http2.constants.NGHTTP2_CANCEL);
+    } catch {}
+    const destroy = () => {
+      note('local_session_destroy');
+      try { session?.on?.("error", drainError); } catch {}
+      try { session?.destroy?.(); } catch {}
+    };
     if (typeof session?.close !== "function") { destroy(); return; }
     // Graceful session shutdown flushes RST_STREAM before closing the socket.
     // A hard bound still prevents a peer from holding cleanup open forever.
@@ -242,7 +358,10 @@ export function openDirectTurn(
         return Promise.resolve({ value, done: false });
       }
       if (error) return Promise.reject(error);
-      if (ended || closed) return Promise.resolve({ done: true });
+      if (ended || closed) {
+        stop();
+        return Promise.resolve({ done: true });
+      }
       if (waiting) return Promise.reject(fault("NATIVE_READER_BUSY", 502));
       return new Promise((resolve, reject) => {
         waiting = { resolve, reject };
@@ -309,171 +428,228 @@ export function openDirectTurn(
   timer = setTimeout(() => { note('transport_deadline'); fail("NATIVE_TRANSPORT_TIMEOUT"); }, timeoutMs);
   timer.unref();
   signal?.addEventListener("abort", abort, { once: true });
-  try {
-    client = connect(NATIVE_ORIGIN);
-    try {
-      socket = client.socket;
-      socket?.setKeepAlive?.(true, 15_000);
-      socket?.prependOnceListener?.('end', socketEnd);
-      socket?.prependOnceListener?.('close', socketClose);
-    } catch {
-      detachSocketListeners();
+
+  const tryFallbackFreshSession = () => {
+    if (!reusedSession || retriedFreshSession || closed || ended || httpStatus !== null || received > 0 || signal?.aborted) {
+      return false;
     }
-    client.on("error", () => fail("NATIVE_CONNECTION_FAILED"));
-    client.on('goaway', (code, _lastStreamId, opaqueData) => {
-      if (Number.isInteger(code) && code >= 0 && code <= 0xffffffff) goawayCode = code;
-      if (opaqueData && opaqueData.length > 0) {
-        const cleaned = Buffer.from(opaqueData).subarray(0, 64).toString('utf8').replace(/[^A-Za-z0-9_.: -]/g, '').trim();
-        if (cleaned) goawayDebugData = cleaned;
+    retriedFreshSession = true;
+    reusedSession = false;
+    stopPing();
+    detachSocketListeners();
+    detachClientListeners();
+    const staleReq = request;
+    const staleClient = client;
+    request = null;
+    client = null;
+    connectionEnd = null;
+    streamCloseCode = null;
+    http2ResetCode = null;
+    goawayCode = null;
+    goawayDebugData = null;
+    pingsSent = 0;
+    try { staleReq?.removeAllListeners?.(); } catch {}
+    try { staleReq?.close?.(http2.constants.NGHTTP2_CANCEL); } catch {}
+    try { staleClient?.on?.("error", drainError); } catch {}
+    try { staleClient?.destroy?.(); } catch {}
+    startSession(false);
+    return true;
+  };
+
+  function startSession(allowPooled) {
+    try {
+      const pooled = allowPooled && poolKey ? takePooledNativeSession(poolKey) : null;
+      reusedSession = pooled !== null;
+      client = pooled ?? connect(NATIVE_ORIGIN);
+      lastInboundAt = Date.now();
+      try {
+        socket = client.socket;
+        socket?.setKeepAlive?.(true, 15_000);
+        socket?.prependOnceListener?.('end', socketEnd);
+        socket?.prependOnceListener?.('close', socketClose);
+      } catch {
+        detachSocketListeners();
       }
-      note('peer_goaway', { ...(goawayCode !== null ? { goawayCode } : {}) });
-    });
-    if (Number.isInteger(pingIntervalMs) && pingIntervalMs > 0 && typeof client.ping === "function") {
-      let pingSeq = 0, activePingSeq = 0;
-      const schedulePing = (delayMs) => {
-        if (closed || ended || client.closed || client.destroyed) return;
-        if (Number.isInteger(maxPingsWithoutData) && maxPingsWithoutData > 0 && pingsSent >= maxPingsWithoutData) return;
-        if (pingTimer) clearTimeout(pingTimer);
-        pingTimer = setTimeout(() => {
-          pingTimer = null;
-          if (closed || ended || client.closed || client.destroyed) return;
-          if (client.connecting || pingInFlight) {
-            schedulePing(Math.min(pingIntervalMs, 5_000));
-            return;
-          }
-          // Only probe when the inbound stream has actually been idle; Google GFE
-          // closes half-closed gRPC connections with GOAWAY(11, too_many_pings) after 22 pings.
-          const idleSinceInbound = Date.now() - lastInboundAt;
-          if (idleSinceInbound < pingIntervalMs) {
-            schedulePing(Math.max(1, pingIntervalMs - idleSinceInbound));
-            return;
-          }
+      onClientError = () => {
+        if (tryFallbackFreshSession()) return;
+        fail("NATIVE_CONNECTION_FAILED");
+      };
+      onGoaway = (code, _lastStreamId, opaqueData) => {
+        if (Number.isInteger(code) && code >= 0 && code <= 0xffffffff) goawayCode = code;
+        if (opaqueData && opaqueData.length > 0) {
+          const cleaned = Buffer.from(opaqueData).subarray(0, 64).toString('utf8').replace(/[^A-Za-z0-9_.: -]/g, '').trim();
+          if (cleaned) goawayDebugData = cleaned;
+        }
+        note('peer_goaway', { ...(goawayCode !== null ? { goawayCode } : {}) });
+      };
+      client.on("error", onClientError);
+      client.on('goaway', onGoaway);
+      if (Number.isInteger(pingIntervalMs) && pingIntervalMs > 0 && typeof client.ping === "function") {
+        let pingSeq = 0, activePingSeq = 0;
+        const activeClient = client;
+        const schedulePing = (delayMs) => {
+          if (closed || ended || client !== activeClient || activeClient.closed || activeClient.destroyed) return;
           if (Number.isInteger(maxPingsWithoutData) && maxPingsWithoutData > 0 && pingsSent >= maxPingsWithoutData) return;
-          const seq = ++pingSeq;
-          activePingSeq = seq;
-          const pingStartedAt = Date.now();
-          pingInFlight = true;
-          pingsSent++;
-          let pingQueued = true;
-          let sent = false;
-          try {
-            sent = client.ping((err) => {
-              if (!pingQueued || seq !== activePingSeq) return;
-              if (pingAckTimer) {
-                clearTimeout(pingAckTimer);
-                pingAckTimer = null;
-              }
-              pingInFlight = false;
-              if (closed || ended) return;
-              if (err) {
-                if (err.code === 'ERR_HTTP2_PING_CANCEL') return;
-                note('transport_ping_timeout');
-                fail('NATIVE_CONNECTION_FAILED');
-                return;
-              }
-              lastInboundAt = Date.now();
-              schedulePing(pingIntervalMs);
-            });
-          } catch {
-            pingQueued = false;
-            pingsSent--;
-            if (activePingSeq === seq) activePingSeq = 0;
-            pingInFlight = false;
-            schedulePing(pingIntervalMs);
-            return;
-          }
-          if (sent === false) {
-            pingQueued = false;
-            pingsSent--;
-            if (activePingSeq === seq) activePingSeq = 0;
-            pingInFlight = false;
-            schedulePing(pingIntervalMs);
-            return;
-          }
-          if (Number.isInteger(pingTimeoutMs) && pingTimeoutMs > 0 && !closed && !ended && pingInFlight && activePingSeq === seq) {
-            const armAckWatchdog = (ackDelayMs) => {
-              pingAckTimer = setTimeout(() => {
-                pingAckTimer = null;
-                if (closed || ended || !pingInFlight || activePingSeq !== seq) return;
-                const idleNow = Date.now() - lastInboundAt;
-                if (lastInboundAt >= pingStartedAt && idleNow < pingTimeoutMs) {
-                  armAckWatchdog(Math.max(1, pingTimeoutMs - idleNow));
+          if (pingTimer) clearTimeout(pingTimer);
+          pingTimer = setTimeout(() => {
+            pingTimer = null;
+            if (closed || ended || client !== activeClient || activeClient.closed || activeClient.destroyed) return;
+            if (activeClient.connecting || pingInFlight) {
+              schedulePing(Math.min(pingIntervalMs, 5_000));
+              return;
+            }
+            // Only probe when the inbound stream has actually been idle; Google GFE
+            // closes half-closed gRPC connections with GOAWAY(11, too_many_pings) after 22 pings.
+            const idleSinceInbound = Date.now() - lastInboundAt;
+            if (idleSinceInbound < pingIntervalMs) {
+              schedulePing(Math.max(1, pingIntervalMs - idleSinceInbound));
+              return;
+            }
+            if (Number.isInteger(maxPingsWithoutData) && maxPingsWithoutData > 0 && pingsSent >= maxPingsWithoutData) return;
+            const seq = ++pingSeq;
+            activePingSeq = seq;
+            const pingStartedAt = Date.now();
+            pingInFlight = true;
+            pingsSent++;
+            let pingQueued = true;
+            let sent = false;
+            try {
+              sent = activeClient.ping((err) => {
+                if (!pingQueued || seq !== activePingSeq || client !== activeClient) return;
+                if (pingAckTimer) {
+                  clearTimeout(pingAckTimer);
+                  pingAckTimer = null;
+                }
+                pingInFlight = false;
+                if (closed || ended) return;
+                if (err) {
+                  if (err.code === 'ERR_HTTP2_PING_CANCEL') return;
+                  note('transport_ping_timeout');
+                  fail('NATIVE_CONNECTION_FAILED');
                   return;
                 }
-                note('transport_ping_timeout');
-                fail('NATIVE_CONNECTION_FAILED');
-              }, ackDelayMs);
-              pingAckTimer.unref();
-            };
-            armAckWatchdog(pingTimeoutMs);
+                lastInboundAt = Date.now();
+                schedulePing(pingIntervalMs);
+              });
+            } catch {
+              pingQueued = false;
+              pingsSent--;
+              if (activePingSeq === seq) activePingSeq = 0;
+              pingInFlight = false;
+              schedulePing(pingIntervalMs);
+              return;
+            }
+            if (sent === false) {
+              pingQueued = false;
+              pingsSent--;
+              if (activePingSeq === seq) activePingSeq = 0;
+              pingInFlight = false;
+              schedulePing(pingIntervalMs);
+              return;
+            }
+            if (Number.isInteger(pingTimeoutMs) && pingTimeoutMs > 0 && !closed && !ended && pingInFlight && activePingSeq === seq) {
+              const armAckWatchdog = (ackDelayMs) => {
+                pingAckTimer = setTimeout(() => {
+                  pingAckTimer = null;
+                  if (closed || ended || !pingInFlight || activePingSeq !== seq || client !== activeClient) return;
+                  const idleNow = Date.now() - lastInboundAt;
+                  if (lastInboundAt >= pingStartedAt && idleNow < pingTimeoutMs) {
+                    armAckWatchdog(Math.max(1, pingTimeoutMs - idleNow));
+                    return;
+                  }
+                  note('transport_ping_timeout');
+                  fail('NATIVE_CONNECTION_FAILED');
+                }, ackDelayMs);
+                pingAckTimer.unref();
+              };
+              armAckWatchdog(pingTimeoutMs);
+            }
+          }, Math.max(1, delayMs));
+          pingTimer.unref();
+        };
+        schedulePing(pingIntervalMs);
+      }
+      const activeRequest = client.request({
+        ":method": "POST",
+        ":path": NATIVE_RPC,
+        authorization: "Bearer " + token,
+        "content-type": "application/grpc",
+        ...(compress ? { "grpc-encoding": "gzip" } : {}),
+        "grpc-timeout": `${timeoutMs}m`,
+        te: "trailers",
+        "user-agent": GATEWAY_USER_AGENT,
+      });
+      request = activeRequest;
+      activeRequest.on("response", headers => {
+        if (request !== activeRequest) return;
+        lastInboundAt = Date.now();
+        note('peer_headers', { httpStatus: Number(headers[':status']), grpcStatus: Number(headers['grpc-status']) });
+        status(headers);
+        if (emitHeaders && !closed && httpStatus === 200) push({ type: 'headers', httpStatus });
+      });
+      activeRequest.on("trailers", headers => {
+        if (request !== activeRequest) return;
+        lastInboundAt = Date.now();
+        note('peer_trailers', { grpcStatus: Number(headers['grpc-status']) });
+        status(headers);
+      });
+      activeRequest.on("error", () => {
+        if (request !== activeRequest) return;
+        if (tryFallbackFreshSession()) return;
+        note('stream_error', { rstCode: activeRequest?.rstCode });
+        if (!rejectPeerReset()) fail("NATIVE_STREAM_FAILED");
+      });
+      activeRequest.on("close", () => {
+        if (request !== activeRequest) return;
+        if (!ended && !closed && tryFallbackFreshSession()) return;
+        note('stream_close', { rstCode: activeRequest?.rstCode });
+        if (!ended && !closed && !rejectPeerReset())
+          fail("NATIVE_STREAM_CLOSED_EARLY");
+      });
+      activeRequest.on("data", (chunk) => {
+        if (closed || request !== activeRequest) return;
+        lastInboundAt = Date.now();
+        note('peer_data', { bytes: chunk.length });
+        try {
+          received += chunk.length;
+          if (received > RESPONSE_LIMITS.wireBytes) return fail("NATIVE_RECEIVE_LIMIT");
+          for (const bytes of reader.push(chunk)) {
+            observeNative(diagnostic, 'frame', bytes);
+            push({ type: "frame", bytes });
           }
-        }, Math.max(1, delayMs));
-        pingTimer.unref();
-      };
-      schedulePing(pingIntervalMs);
-    }
-    request = client.request({
-      ":method": "POST",
-      ":path": NATIVE_RPC,
-      authorization: "Bearer " + token,
-      "content-type": "application/grpc",
-      ...(compress ? { "grpc-encoding": "gzip" } : {}),
-      "grpc-timeout": `${timeoutMs}m`,
-      te: "trailers",
-      "user-agent": GATEWAY_USER_AGENT,
-    });
-    request.on("response", headers => {
-      lastInboundAt = Date.now();
-      note('peer_headers', { httpStatus: Number(headers[':status']), grpcStatus: Number(headers['grpc-status']) });
-      status(headers);
-      if (emitHeaders && !closed && httpStatus === 200) push({ type: 'headers', httpStatus });
-    });
-    request.on("trailers", headers => { lastInboundAt = Date.now(); note('peer_trailers', { grpcStatus: Number(headers['grpc-status']) }); status(headers); });
-    request.on("error", () => {
-      note('stream_error', { rstCode: request?.rstCode });
-      if (!rejectPeerReset()) fail("NATIVE_STREAM_FAILED");
-    });
-    request.on("close", () => {
-      note('stream_close', { rstCode: request?.rstCode });
-      if (!ended && !closed && !rejectPeerReset())
-        fail("NATIVE_STREAM_CLOSED_EARLY");
-    });
-    request.on("data", (chunk) => {
-      if (closed) return;
-      lastInboundAt = Date.now();
-      note('peer_data', { bytes: chunk.length });
-      try {
-        received += chunk.length;
-        if (received > RESPONSE_LIMITS.wireBytes) return fail("NATIVE_RECEIVE_LIMIT");
-        for (const bytes of reader.push(chunk)) {
-          observeNative(diagnostic, 'frame', bytes);
-          push({ type: "frame", bytes });
+        } catch {
+          fail("NATIVE_FRAME_REJECTED");
         }
-      } catch {
-        fail("NATIVE_FRAME_REJECTED");
-      }
-    });
-    request.on("end", () => {
-      lastInboundAt = Date.now();
-      note('stream_end', { rstCode: request?.rstCode });
-      if (closed) return;
-      // Node may emit readable 'end' for RST_STREAM(CANCEL). That is not a successful end.
-      if (rejectPeerReset()) return;
-      try {
-        reader.finish();
-        push({ type: "end", httpStatus, grpcStatus });
-        ended = true;
-        clearTimeout(timer);
-        stopPing();
-      } catch {
-        fail("NATIVE_FRAME_REJECTED");
-      }
-    });
-    note('local_half_close', { bytes: wire.length });
-    request.end(wire);
-  } catch {
-    fail("NATIVE_CONNECTION_FAILED");
+      });
+      activeRequest.on("end", () => {
+        if (request !== activeRequest) return;
+        lastInboundAt = Date.now();
+        if (!closed && Number.isInteger(activeRequest?.rstCode) && activeRequest.rstCode > 0 && tryFallbackFreshSession()) {
+          return;
+        }
+        note('stream_end', { rstCode: activeRequest?.rstCode });
+        if (closed) return;
+        // Node may emit readable 'end' for RST_STREAM(CANCEL). That is not a successful end.
+        if (rejectPeerReset()) return;
+        try {
+          reader.finish();
+          push({ type: "end", httpStatus, grpcStatus });
+          ended = true;
+          clearTimeout(timer);
+          stopPing();
+        } catch {
+          fail("NATIVE_FRAME_REJECTED");
+        }
+      });
+      note('local_half_close', { bytes: wire.length });
+      activeRequest.end(wire);
+    } catch {
+      if (tryFallbackFreshSession()) return;
+      fail("NATIVE_CONNECTION_FAILED");
+    }
   }
+
+  startSession(true);
   return {
     events,
     cancel,

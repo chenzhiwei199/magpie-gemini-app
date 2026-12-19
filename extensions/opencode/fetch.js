@@ -195,6 +195,7 @@ export function createOpenCodeFetch({
   postOutputToolIdleMs,
   maxPostOutputThoughtHoldMs,
   preToolTextHoldBytes,
+  streamReasoning = true,
 } = {}) {
   if (typeof resolveAccessToken !== 'function') {
     throw new TypeError('resolveAccessToken is required');
@@ -341,12 +342,14 @@ export function createOpenCodeFetch({
         // before the final upstream evidence has been checked and recorded.
         const result = await provider.runTurn('opencode-session', body, witness ? () => {} : async event => {
           if (event.modelProgress) mark('role_ms');
+          if (event.reasoning) { mark('role_ms'); mark('reasoning_ms'); }
           if (event.content || event.call) mark('output_ms');
           await onDelta(event);
         }, {
           preNormalized:true, temporaryTurn, wireNote, useContextReferences:referencesAllowed,
           nativeDiagnostic: diagnostic,
           incrementalOutput: !witness && Boolean(payload.stream),
+          streamReasoning,
           deferToolCalls: true,
           signal,
           recoveryCode,
@@ -625,6 +628,10 @@ export function createOpenCodeFetch({
             if (!ev || typeof ev !== 'object') return;
             if (ev.modelProgress) { ensureRoleSent(); return; }
             if (ev.reset && !emittedAny) return;
+            if (typeof ev.reasoning === 'string' && ev.reasoning.length > 0) {
+              ensureRoleSent();
+              sendDeltaChunk({ reasoning_content: ev.reasoning }, null);
+            }
             if (typeof ev.content === 'string' && ev.content.length > 0) {
               ensureRoleSent();
               emittedAny = true;

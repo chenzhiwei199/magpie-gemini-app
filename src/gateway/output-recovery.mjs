@@ -5,6 +5,93 @@ import { MODEL_MODES, canonicalModel } from '../openai-contract.mjs';
 import { parse } from '../../native-wire/protobuf.mjs';
 import { protocolError } from '../tool-protocol.mjs';
 export const EMPTY_RESPONSE_REASONS = Object.freeze(['no_text', 'whitespace_only', 'thoughts_only', 'post_parse_empty']);
+const THOUGHT_UTF8 = new TextDecoder('utf-8', { fatal: true });
+
+function decodeCleanThoughtText(buf, { trim = true } = {}) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > 65536) return null;
+  let text;
+  try {
+    text = THOUGHT_UTF8.decode(buf);
+  } catch {
+    return null;
+  }
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) return null;
+  const trimmed = text.trim();
+  if (!trimmed.length) return null;
+  return trim ? trimmed : text;
+}
+
+export function extractNativeThoughtSummary(fields) {
+  const steps = [];
+  let postAnswerChip = false;
+  if (Array.isArray(fields)) {
+    for (const field of fields) {
+      if (field.number !== 6 || field.wire !== 2 || field.payload.length === 0) continue;
+      let outer;
+      try {
+        outer = parse(field.payload);
+      } catch {
+        continue;
+      }
+      const card = outer.find(f => f.number === 13 && f.wire === 2 && f.payload.length > 0);
+      if (!card) continue;
+      let sub;
+      try {
+        sub = parse(card.payload);
+      } catch {
+        continue;
+      }
+      // Field 14 = 1 marks the post-answer collapsed UI chip ("Analyzed ...").
+      if (sub.some(f => f.number === 14 && f.wire === 0 && f.payload.some(b => b !== 0))) {
+        postAnswerChip = true;
+        continue;
+      }
+      let body = decodeCleanThoughtText(sub.find(f => f.number === 4 && f.wire === 2)?.payload);
+      if (!body) {
+        const f6 = sub.find(f => f.number === 6 && f.wire === 2 && f.payload.length > 0);
+        if (f6) {
+          try {
+            body = decodeCleanThoughtText(parse(f6.payload).find(f => f.number === 1 && f.wire === 2)?.payload);
+          } catch {}
+        }
+      }
+      if (body) {
+        steps.push(`${body}\n\n`);
+        continue;
+      }
+      const title = decodeCleanThoughtText(sub.find(f => f.number === 9 && f.wire === 2)?.payload);
+      const subtitle = decodeCleanThoughtText(sub.find(f => f.number === 10 && f.wire === 2)?.payload);
+      let action = null;
+      const f3 = sub.find(f => f.number === 3 && f.wire === 2 && f.payload.length > 0);
+      if (f3) {
+        try {
+          action = decodeCleanThoughtText(parse(f3.payload).find(f => f.number === 3 && f.wire === 2)?.payload);
+        } catch {}
+      }
+      const detail = subtitle || action;
+      if (title && detail) steps.push(`**${title}**\n${detail}\n\n`);
+      else if (title) steps.push(`**${title}**\n\n`);
+      else if (detail) steps.push(`${detail}\n\n`);
+    }
+  }
+  let modelThoughtText = null;
+  if (steps.length === 0 && Array.isArray(fields)) {
+    const model = fields.find(f => f.number === 1 && f.wire === 2);
+    if (model) {
+      try {
+        const mf = parse(model.payload);
+        const thoughts = mf.find(f => f.number === 12 && f.wire === 2);
+        if (thoughts) {
+          const tf = parse(thoughts.payload);
+          const t1 = tf.find(f => f.number === 1 && f.wire === 2);
+          if (t1) modelThoughtText = decodeCleanThoughtText(t1.payload, { trim: false });
+        }
+      } catch {}
+    }
+  }
+  return { steps, modelThoughtText, postAnswerChip };
+}
+
 export function inspectNativeOutput(fields) {
   const singular = (list, number, wire = 2) => {
     const found = list.filter(field => field.number === number);

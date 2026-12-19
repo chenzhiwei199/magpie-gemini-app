@@ -85,6 +85,7 @@ export function buildOpenCodeV2Models({ providerID = PROVIDER_ID } = {}) {
     name: spec.name,
     capabilities: {
       tools: true,
+      reasoning: spec.reasoning,
       input: ['text', 'image'],
       output: ['text'],
       temperature: false,
